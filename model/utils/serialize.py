@@ -144,6 +144,13 @@ class NNUEWriter:
             self.write_fc_layer(
                 model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
             )
+            if model.draw_head is not None:
+                self.write_fc_layer(
+                    model,
+                    model.draw_head.at_index(bucket),
+                    model.draw_head.layer_key,
+                    f"bucket {bucket} draw",
+                )
 
     @property
     def buf(self) -> bytearray:
@@ -162,6 +169,10 @@ class NNUEWriter:
             model.layer_stacks.l2.linear,
             model.layer_stacks.output.linear,
         ]
+        # The draw head is hashed as one more single-output layer after the
+        # output layer, so plain and draw-head nets and engines reject each other.
+        if model.draw_head is not None:
+            layers.append(model.draw_head.linear)
         for layer in layers:
             layer_hash = 0xCC03DAE4
             layer_hash += layer.out_features // model.num_ls_buckets
@@ -296,6 +307,8 @@ class NNUEReader:
             self.model.layer_stacks.l2,
             self.model.layer_stacks.output,
         ]
+        if self.model.draw_head is not None:
+            layers.append(self.model.draw_head)
         num_ls_buckets = self.model.num_ls_buckets
         l_w_slices = [
             torch.chunk(layer.linear.weight.data, num_ls_buckets, dim=0)

@@ -4,6 +4,7 @@ from torch import nn
 from .config import ModelConfig
 from .modules import ComposedFeatureTransformer, LayerStacks, get_feature_cls
 from .modules.layer_stacks import stack_count, stack_keys
+from .modules.stacked_linear import StackedLinear
 from .quantize import QuantizationManager
 
 
@@ -35,9 +36,21 @@ class NNUEModel(nn.Module):
         )
         self.num_ls_buckets = self.layer_stacks.count
 
-        self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
-
         self.input.init_weights()
+
+        # Created after all other initialisation so that the random init of the
+        # other layers is identical with and without the draw head.
+        self.draw_head: StackedLinear | None = None
+        if config.draw_head:
+            self.draw_head = StackedLinear(
+                self.L2 * 2 + self.L3 * 2,
+                1,
+                self.num_ls_buckets,
+                self.quantization,
+                "ls_draw",
+            )
+
+        self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
 
     @torch.no_grad()
     def clip_weights(self, include_input):
@@ -117,7 +130,14 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_draw: bool = False,
+        detach_draw: bool = False,
     ):
+        """Return the eval, or (eval, draw logit) when return_draw is set.
+
+        The draw logit comes from a head on the inputs of the output layer.
+        detach_draw stops its gradient from reaching the rest of the network.
+        """
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
         l0_ = self.forward_ft(
@@ -128,8 +148,25 @@ class NNUEModel(nn.Module):
             fake_quantize_acts,
             fake_quantize_weights,
         )
-        x = self.layer_stacks(
-            l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
+        if not return_draw:
+            return self.layer_stacks(
+                l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
+            )
+
+        if self.draw_head is None:
+            raise RuntimeError("return_draw requires a model built with draw_head.")
+
+        x, features = self.layer_stacks(
+            l0_,
+            layer_stack_indices,
+            fake_quantize_acts,
+            fake_quantize_weights,
+            return_features=True,
+        )
+        if detach_draw:
+            features = features.detach()
+        draw_logit = self.draw_head(
+            features, layer_stack_indices, fake_quantize_weights
         )
 
-        return x
+        return x, draw_logit

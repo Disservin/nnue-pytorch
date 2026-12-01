@@ -37,6 +37,11 @@ class ModelConfig(LayerStacksConfig):
     # Not omitting prefix on purpose.
     quantize_config: QuantizationConfig = field(default_factory=QuantizationConfig)
 
+    draw_head: bool = False
+    """Add a head predicting the probability that the game was drawn. It reads the
+    same inputs as the output layer and is exported as a fourth layer per bucket,
+    which changes the network hash: only an engine built for it can load the net."""
+
 
 @dataclass(kw_only=True)
 class LambdaConfig:
@@ -118,6 +123,10 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    draw_loss_weight: float = 0.0
+    """Weight of the draw head's binary cross-entropy in the training loss (requires --draw-head)."""
+    draw_head_detach: bool = False
+    """Stop the draw loss's gradient at the draw head, so the eval network trains exactly as without it."""
 
 
 @dataclass(kw_only=True)

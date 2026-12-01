@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
 
@@ -84,6 +85,29 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     return loss
 
 
+def calculate_draw_losses(draw_logit, scorenet, outcome, loss_params):
+    """Binary cross-entropy of the draw head against "the game was drawn".
+
+    Also returns, for comparison only, the same loss for the draw probability
+    implied by the eval alone through the loss's win-rate model. A draw head
+    is only useful if it beats that baseline.
+    """
+    is_draw = ((outcome - 0.5).abs() < 0.25).to(draw_logit.dtype)
+    draw_loss = F.binary_cross_entropy_with_logits(draw_logit, is_draw)
+
+    with torch.no_grad():
+        q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
+        qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
+        eval_draw = (1.0 - q.sigmoid() - qm.sigmoid()).clamp(1e-6, 1.0 - 1e-6)
+        eval_draw_loss = F.binary_cross_entropy(eval_draw.float(), is_draw.float())
+
+    return draw_loss, eval_draw_loss, is_draw.mean()
+
+
+def _unwrap_compiled(module: nn.Module) -> nn.Module:
+    return getattr(module, "_orig_mod", module)
+
+
 class NNUE(nn.Module):
     def __init__(
         self,
@@ -127,6 +151,42 @@ class NNUE(nn.Module):
                 "val_loss_epoch": MeanMetric(nan_strategy="disable"),
             }
         )
+
+        # Draw head diagnostics, only updated when the model has a draw head.
+        self.draw_metrics = MetricCollection(
+            {
+                f"{stage}_{name}": MeanMetric(nan_strategy="disable")
+                for stage in ("train", "val")
+                for name in ("draw_loss", "draw_loss_evalmodel", "draw_rate")
+            }
+        )
+
+        if config.loss_params.draw_loss_weight != 0.0 and not self.has_draw_head:
+            raise ValueError("--draw-loss-weight requires --draw-head.")
+
+    @property
+    def has_draw_head(self) -> bool:
+        return getattr(_unwrap_compiled(self.model), "draw_head", None) is not None
+
+    def forward_kwargs(self) -> dict:
+        """Extra model() keyword arguments for training and validation."""
+        if not self.has_draw_head:
+            return {}
+        return {
+            "return_draw": True,
+            "detach_draw": self.config.loss_params.draw_head_detach,
+        }
+
+    def compute_draw_metrics(self, stage: str) -> dict[str, float]:
+        """Epoch means of the draw diagnostics for stage, then reset them."""
+        if not self.has_draw_head:
+            return {}
+        out = {}
+        for name in ("draw_loss", "draw_loss_evalmodel", "draw_rate"):
+            metric = self.draw_metrics[f"{stage}_{name}"]
+            out[f"{stage}_{name}_epoch"] = metric.compute().item()
+            metric.reset()
+        return out
 
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
@@ -244,6 +304,19 @@ class NNUE(nn.Module):
                 }
             )
 
+        draw_head = _unwrap_compiled(self.model).draw_head
+        if draw_head is not None:
+            train_params.append(
+                {
+                    "params": [draw_head.linear.weight],
+                    "lr": LRs[8],
+                    "weight_decay": dense_wd,
+                }
+            )
+            train_params.append(
+                {"params": [draw_head.linear.bias], "lr": LRs[9], "weight_decay": 0.0}
+            )
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 
@@ -348,6 +421,15 @@ class NNUE(nn.Module):
             remap = {k.replace("_orig_mod.", ""): k for k in expected}
             state_dict = {remap.get(k, k): v for k, v in state_dict.items()}
 
+        # A model with a draw head may start from weights that never had one
+        # (e.g. finetuning a master net): the head then keeps its fresh init.
+        draw_prefixes = ("model.draw_head.", "model._orig_mod.draw_head.")
+        expected_draw = {
+            k: v for k, v in expected.items() if k.startswith(draw_prefixes)
+        }
+        if expected_draw and not any(k.startswith(draw_prefixes) for k in state_dict):
+            state_dict.update(expected_draw)
+
         super().load_state_dict(state_dict, *args, **kwargs)
 
         if lambda_scheduler_state is not None:
@@ -408,7 +490,7 @@ class NNUE(nn.Module):
             _score,
             layer_stack_indices,
         ) = batch
-        scorenet = self.model(
+        output = self.model(
             us,
             them,
             white_indices,
@@ -416,12 +498,25 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            **self.forward_kwargs(),
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
+        draw_logit = None
+        if isinstance(output, tuple):
+            output, draw_logit = output
+        return self.compute_loss_with_scorenet(output, batch, current_step, draw_logit)
 
     def compute_loss_with_scorenet(
-        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
+        self,
+        scorenet: Tensor,
+        batch: tuple[Tensor, ...],
+        current_step: int,
+        draw_logit: Tensor | None = None,
     ):
+        """Return the eval loss, plus the weighted draw loss when training.
+
+        Validation and test report the eval loss alone, so val_loss stays
+        comparable with runs without a draw head.
+        """
         (
             _us,
             _them,
@@ -456,4 +551,17 @@ class NNUE(nn.Module):
             scorenet, score, outcome, self.config.loss_params, actual_lambda
         )
 
-        return sf_loss
+        if draw_logit is None:
+            return sf_loss
+
+        draw_loss, eval_draw_loss, draw_rate = calculate_draw_losses(
+            draw_logit, scorenet.detach(), outcome, self.config.loss_params
+        )
+        stage = "train" if self.training else "val"
+        self.draw_metrics[f"{stage}_draw_loss"].update(draw_loss.detach())
+        self.draw_metrics[f"{stage}_draw_loss_evalmodel"].update(eval_draw_loss)
+        self.draw_metrics[f"{stage}_draw_rate"].update(draw_rate)
+
+        if not self.training:
+            return sf_loss
+        return sf_loss + self.config.loss_params.draw_loss_weight * draw_loss

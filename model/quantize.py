@@ -121,7 +121,12 @@ class QuantizationManager:
             "ls_l2_bias": self.weight_scale_hidden[1] * self.hidden_quantized_one,
             "ls_output_weight": self.weight_scale_hidden[2],
             "ls_output_bias": self.weight_scale_hidden[2] * self.hidden_quantized_one,
+            # The draw head reads the output layer's inputs and is stored like it.
+            "ls_draw_weight": self.weight_scale_hidden[2],
+            "ls_draw_bias": self.weight_scale_hidden[2] * self.hidden_quantized_one,
         }
+        # Quantized draw head output per unit of logit.
+        self.draw_logit_one = self.weight_scale_hidden[2] * self.hidden_quantized_one
 
     def get_ft_weight_bounds(self, dtype: torch.dtype) -> tuple[float, float]:
         info = torch.iinfo(dtype)
@@ -177,7 +182,7 @@ class QuantizationManager:
     def generate_weight_clipping_config(
         self, model: "NNUEModel"
     ) -> list[WeightClippingConfig]:
-        return [
+        clipping: list[WeightClippingConfig] = [
             {
                 "params": [model.layer_stacks.l1.linear.weight],
                 "min_weight": -self.max_hidden_weight[0],
@@ -198,6 +203,16 @@ class QuantizationManager:
                 "stacked_layer": model.layer_stacks.output,
             },
         ]
+        draw_head = getattr(model, "draw_head", None)
+        if draw_head is not None:
+            clipping.append(
+                {
+                    "params": [draw_head.linear.weight],
+                    "min_weight": -self.max_hidden_weight[2],
+                    "max_weight": self.max_hidden_weight[2],
+                }
+            )
+        return clipping
 
     def quantize_feature_transformer_weights(
         self,

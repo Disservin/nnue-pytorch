@@ -112,6 +112,38 @@ def eval_model_batch(
 re_nnue_eval = re.compile(
     r"NNUE evaluation\s+([-+]?\d+)\s+\(side to move, internal units\)"
 )
+re_nnue_draw = re.compile(r"NNUE draw logit\s+([-+]?\d+)\s+\(quantized\)")
+
+
+def eval_model_draw_batch(
+    model: M.NNUEModel,
+    batch: data_loader.SparseBatchPtr,
+    device: str,
+    fake_quantize: bool,
+):
+    """Draw head output in the engine's quantized units (1.0 logit = draw_logit_one)."""
+    (
+        us,
+        them,
+        white_indices,
+        black_indices,
+        _outcome,
+        _score,
+        layer_stack_indices,
+    ) = batch.contents.get_tensors(device)
+
+    _, draw_logit = model.forward(
+        us,
+        them,
+        white_indices,
+        black_indices,
+        layer_stack_indices,
+        fake_quantize_acts=fake_quantize,
+        fake_quantize_weights=fake_quantize,
+        return_draw=True,
+    )
+    scale = model.quantization.draw_logit_one
+    return [v.item() * scale for v in draw_logit]
 
 
 def sigmoid(x):
@@ -279,8 +311,13 @@ def compute_correlation(cmp_evals, ref_evals, fens, title, cmp_name, ref_name):
 
 
 def eval_engine_batch(engine_path, net_path, fens):
+    return eval_engine_batch_with_draw(engine_path, net_path, fens)[0]
+
+
+def eval_engine_batch_with_draw(engine_path, net_path, fens):
+    """Return the engine's evals, and its quantized draw logits if it prints them."""
     if not fens:
-        return []
+        return [], []
     engine = subprocess.Popen(
         [engine_path],
         stdin=subprocess.PIPE,
@@ -299,7 +336,12 @@ def eval_engine_batch(engine_path, net_path, fens):
         raise ValueError(
             f"number of evals returned by the engine doesn't match the number of fens. Got {len(evals)} evals and {len(fens)} fens. Output was:\n{out}"
         )
-    return [int(v) for v in evals]
+    draws = re.findall(re_nnue_draw, out)
+    if draws and len(draws) != len(fens):
+        raise ValueError(
+            f"Got {len(draws)} draw logits from the engine for {len(fens)} fens."
+        )
+    return [int(v) for v in evals], [int(v) for v in draws]
 
 
 def filter_fens(fens):
@@ -348,6 +390,7 @@ def init_random_weights(model: M.NNUEModel) -> None:
             model.layer_stacks.l1,
             model.layer_stacks.l2,
             model.layer_stacks.output,
+            *([model.draw_head] if model.draw_head is not None else []),
         ]:
             if (
                 hasattr(ls, "linear")
@@ -510,6 +553,9 @@ def main():
         nnue_evals = []
         nnue_quantized_evals = []
         engine_evals = []
+        has_draw_head = nnue_model.draw_head is not None
+        nnue_quantized_draws = []
+        engine_draws = []
         all_fens = []
 
         done = 0
@@ -540,13 +586,24 @@ def main():
             nnue_quantized_evals += eval_model_batch(
                 nnue_model, b, cross_check_config.device, True
             )
+            if has_draw_head:
+                nnue_quantized_draws += eval_model_draw_batch(
+                    nnue_model, b, cross_check_config.device, True
+                )
             data_loader.destroy_sparse_batch(b)
 
-            engine_evals += eval_engine_batch(
+            batch_evals, batch_draws = eval_engine_batch_with_draw(
                 cross_check_config.engine,
                 net_path,
                 fens,
             )
+            engine_evals += batch_evals
+            if has_draw_head:
+                if not batch_draws:
+                    raise RuntimeError(
+                        "The net has a draw head but the engine printed no draw logits."
+                    )
+                engine_draws += batch_draws
 
             done += len(fens)
             print(f"Processed {done} positions.")
@@ -595,6 +652,16 @@ def main():
                 engine_evals,
                 all_fens,
                 "QUANTIZED NNUE VS SF",
+                "NNUE (Q)",
+                "SF",
+            )
+
+        if has_draw_head:
+            compute_correlation(
+                nnue_quantized_draws,
+                engine_draws,
+                all_fens,
+                "QUANTIZED NNUE VS SF (draw logit, quantized units)",
                 "NNUE (Q)",
                 "SF",
             )
