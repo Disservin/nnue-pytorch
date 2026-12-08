@@ -42,16 +42,45 @@ class K32H3(InputFeature):
     NUM_REAL_FEATURES = 704 * NUM_BUCKETS  # 67,584
     EXPORT_WEIGHT_DTYPE = torch.int8
 
-    def __init__(self, num_outputs: int):
+    def __init__(self, num_outputs: int, hier_factors: bool = False):
         super().__init__()
 
         self.num_outputs = num_outputs
+        self.hier_factors = hier_factors
         self.weight = nn.Parameter(
             torch.empty(self.NUM_INPUTS, num_outputs, dtype=torch.float32)
         )
         self.virtual_weight = nn.Parameter(
             torch.zeros(self.NUM_INPUTS_VIRTUAL, num_outputs, dtype=torch.float32)
         )
+        if self.hier_factors:
+            self.virtual_king_weight = nn.Parameter(
+                torch.zeros(
+                    self.NUM_KING_BUCKETS * self.NUM_PLANES,
+                    num_outputs,
+                    dtype=torch.float32,
+                )
+            )
+            self.virtual_block_weight = nn.Parameter(
+                torch.zeros(
+                    self.NUM_STATES * self.NUM_PLANES,
+                    num_outputs,
+                    dtype=torch.float32,
+                )
+            )
+            rows = torch.arange(self.NUM_INPUTS, dtype=torch.int32)
+            self.register_buffer("map_global", rows % self.NUM_PLANES, persistent=False)
+            self.register_buffer(
+                "map_king",
+                rows % (self.NUM_KING_BUCKETS * self.NUM_PLANES),
+                persistent=False,
+            )
+            self.register_buffer(
+                "map_block",
+                (rows // (self.NUM_KING_BUCKETS * self.NUM_PLANES)) * self.NUM_PLANES
+                + (rows % self.NUM_PLANES),
+                persistent=False,
+            )
 
         self.reset_parameters()
 
@@ -59,17 +88,47 @@ class K32H3(InputFeature):
     def own_king_square(cls, bucket: int) -> int:
         return InverseKingBuckets[bucket % cls.NUM_KING_BUCKETS]
 
-    def virtual_layout(self) -> tuple[torch.Tensor, int]:
+    def virtual_layout(self) -> tuple[torch.Tensor, int] | None:
+        if self.hier_factors:
+            return None
         return self.virtual_weight, self.NUM_BUCKETS
+
+    def virtual_factors(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if not self.hier_factors:
+            return []
+        return [
+            (self.virtual_weight, self.map_global),
+            (self.virtual_king_weight, self.map_king),
+            (self.virtual_block_weight, self.map_block),
+        ]
 
     @torch.no_grad()
     def coalesce(self) -> None:
-        self.weight.add_(self.virtual_weight.repeat(self.NUM_BUCKETS, 1))
+        if self.hier_factors:
+            p_view = self.weight.view(
+                self.NUM_STATES, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+            )
+            p_view.add_(self.virtual_weight.view(1, 1, self.NUM_PLANES, -1))
+            p_view.add_(
+                self.virtual_king_weight.view(
+                    1, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+                )
+            )
+            p_view.add_(
+                self.virtual_block_weight.view(
+                    self.NUM_STATES, 1, self.NUM_PLANES, -1
+                )
+            )
+        else:
+            self.weight.add_(self.virtual_weight.repeat(self.NUM_BUCKETS, 1))
         self.zero_virtual_weights()
 
     @torch.no_grad()
     def zero_virtual_weights(self) -> None:
         self.virtual_weight.zero_()
+        if self.hier_factors:
+            self.virtual_king_weight.zero_()
+            self.virtual_block_weight.zero_()
 
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -81,6 +140,26 @@ class K32H3(InputFeature):
         min_weight, max_weight = quantization.get_ft_weight_bounds(
             self.EXPORT_WEIGHT_DTYPE
         )
+
+        if self.hier_factors:
+            p_view = p_data_fp32.view(
+                self.NUM_STATES, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+            )
+            vg = self.virtual_weight.data.view(1, 1, self.NUM_PLANES, -1)
+            vk = self.virtual_king_weight.data.view(
+                1, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+            )
+            vb = self.virtual_block_weight.data.view(
+                self.NUM_STATES, 1, self.NUM_PLANES, -1
+            )
+            p_view.add_(vg)
+            p_view.add_(vk)
+            p_view.add_(vb)
+            p_view.clamp_(min_weight, max_weight)
+            p_view.sub_(vb)
+            p_view.sub_(vk)
+            p_view.sub_(vg)
+            return
 
         virtual_params = self.virtual_weight.data
 

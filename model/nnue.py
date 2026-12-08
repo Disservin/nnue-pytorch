@@ -244,6 +244,56 @@ class NNUE(nn.Module):
                 }
             )
 
+        # Scale hierarchical virtual factor LRs so total effective AdamW step matches baseline.
+        hier_mult = optimizer_config.hier_virtual_lr_mult
+        if any(getattr(f, "hier_factors", False) for f in self.model.input.features):
+            k32_global_ids = set()
+            k32_sub_ids = set()
+            threat_sub_ids = set()
+            pp_sub_ids = set()
+            for f in self.model.input.features:
+                if not getattr(f, "hier_factors", False):
+                    continue
+                fname = type(f).__name__
+                if fname == "K32H3":
+                    k32_global_ids.add(id(f.virtual_weight))
+                    k32_sub_ids.add(id(f.virtual_king_weight))
+                    k32_sub_ids.add(id(f.virtual_block_weight))
+                elif fname == "FullThreats":
+                    for w, _ in f.virtual_factors():
+                        threat_sub_ids.add(id(w))
+                elif fname == "PP3Wide":
+                    for w, _ in f.virtual_factors():
+                        pp_sub_ids.add(id(w))
+            handled = k32_global_ids | k32_sub_ids | threat_sub_ids | pp_sub_ids
+            if handled:
+                vrows = train_params[1]["params"]
+                train_params[1]["params"] = [p for p in vrows if id(p) not in handled]
+                k32_global_mult = max(0.25, 1.0 - 2.0 * hier_mult)
+                train_params.append(
+                    {
+                        "params": [p for p in vrows if id(p) in k32_global_ids],
+                        "lr": LRs[0] * k32_global_mult,
+                        "weight_decay": virtual_ft_wd,
+                    }
+                )
+                train_params.append(
+                    {
+                        "params": [
+                            p for p in vrows if id(p) in k32_sub_ids | pp_sub_ids
+                        ],
+                        "lr": LRs[0] * hier_mult,
+                        "weight_decay": virtual_ft_wd,
+                    }
+                )
+                train_params.append(
+                    {
+                        "params": [p for p in vrows if id(p) in threat_sub_ids],
+                        "lr": LRs[0] * threat_mult * hier_mult,
+                        "weight_decay": virtual_ft_wd,
+                    }
+                )
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 

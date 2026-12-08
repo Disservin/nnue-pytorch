@@ -22,8 +22,24 @@ class InputFeature(nn.Module, ABC):
         fused merge kernel (fused_weight_quant) both build the weight from it."""
         return None
 
+    def virtual_factors(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Optional list of (virtual_table, row_map) additive factorizers.
+        row_map is int32 of length NUM_INPUTS; entries < 0 skip adding."""
+        return []
+
     def merged_weight(self) -> torch.Tensor:
         """Return effective weight matrix (with virtual weights merged if applicable)."""
+        factors = self.virtual_factors()
+        if factors:
+            w = self.weight
+            for v, rmap in factors:
+                valid = rmap >= 0
+                if valid.all():
+                    w = w + v[rmap]
+                else:
+                    idx = rmap.clamp(min=0)
+                    w = w + v[idx] * valid.unsqueeze(1).to(w.dtype)
+            return w
         layout = self.virtual_layout()
         if layout is None:
             return self.weight

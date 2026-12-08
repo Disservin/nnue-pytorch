@@ -38,6 +38,59 @@ extern "C" __global__ void merge_quant(float4* __restrict__ out, const float4* _
         }
     }
 }
+
+extern "C" __global__ void merge_quant_factors(
+    float4* __restrict__ out,
+    const float4* __restrict__ w,
+    int nrows, int cols4,
+    const float4* __restrict__ v0, const int* __restrict__ m0,
+    const float4* __restrict__ v1, const int* __restrict__ m1,
+    const float4* __restrict__ v2, const int* __restrict__ m2,
+    const float4* __restrict__ v3, const int* __restrict__ m3,
+    float s, float inv, int do_quant) {
+    const long long total = (long long)nrows * cols4;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (long long)blockDim.x * gridDim.x) {
+        int r = (int)(idx / cols4);
+        int c = (int)(idx - (long long)r * cols4);
+        float4 x = w[idx];
+        if (v0 != nullptr) {
+            int g = m0[r];
+            if (g >= 0) {
+                float4 a = v0[(long long)g * cols4 + c];
+                x.x += a.x; x.y += a.y; x.z += a.z; x.w += a.w;
+            }
+        }
+        if (v1 != nullptr) {
+            int g = m1[r];
+            if (g >= 0) {
+                float4 a = v1[(long long)g * cols4 + c];
+                x.x += a.x; x.y += a.y; x.z += a.z; x.w += a.w;
+            }
+        }
+        if (v2 != nullptr) {
+            int g = m2[r];
+            if (g >= 0) {
+                float4 a = v2[(long long)g * cols4 + c];
+                x.x += a.x; x.y += a.y; x.z += a.z; x.w += a.w;
+            }
+        }
+        if (v3 != nullptr) {
+            int g = m3[r];
+            if (g >= 0) {
+                float4 a = v3[(long long)g * cols4 + c];
+                x.x += a.x; x.y += a.y; x.z += a.z; x.w += a.w;
+            }
+        }
+        if (do_quant) {
+            out[idx] = make_float4(rintf(x.x * s) * inv, rintf(x.y * s) * inv,
+                                   rintf(x.z * s) * inv, rintf(x.w * s) * inv);
+        } else {
+            out[idx] = x;
+        }
+    }
+}
 """
 
 
@@ -154,3 +207,153 @@ def merge_and_fake_quantize(segs, scale):
     layout = tuple((v is not None, nb) for _, v, nb in segs)
     params = [p for w, v, _ in segs for p in ((w, v) if v is not None else (w,))]
     return _MergeFakeQuant.apply(scale, layout, *params)
+
+
+_VALID_MAP_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _valid_pairs(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    key = id(m)
+    pair = _VALID_MAP_CACHE.get(key)
+    if pair is None or pair[0].device != m.device:
+        valid_rows = torch.nonzero(m >= 0, as_tuple=False).flatten()
+        valid_groups = m[valid_rows].long()
+        pair = (valid_rows, valid_groups)
+        _VALID_MAP_CACHE[key] = pair
+    return pair
+
+
+def factor_segments_of(features):
+    """[(weight, [(v, map), ...])] for features using virtual_factors()."""
+    segs = []
+    any_factors = False
+    for f in features:
+        vf = f.virtual_factors()
+        if vf:
+            any_factors = True
+            if len(vf) > 4:
+                return None
+            segs.append((f.weight, vf))
+        elif f.virtual_layout() is None and f.merged_weight() is f.weight:
+            segs.append((f.weight, []))
+        else:
+            return None
+    return segs if any_factors else None
+
+
+def factors_usable(segs) -> bool:
+    if not (HAS_CUPY and segs is not None):
+        return False
+    for w, vf in segs:
+        if not _float4_addressable(w):
+            return False
+        for v, m in vf:
+            if not _float4_addressable(v):
+                return False
+            if not (m.is_cuda and m.dtype == torch.int32 and m.is_contiguous()):
+                return False
+    return True
+
+
+class _MergeFactorsFakeQuant(torch.autograd.Function):
+    @staticmethod
+    @torch.compiler.disable
+    def forward(ctx, scale, do_quant, factor_counts, maps, *params):
+        s = np.float32(scale)
+        inv = np.float32(1.0) / s
+        dq = np.int32(1 if do_quant else 0)
+        p_idx = 0
+        rows = 0
+        for nf in factor_counts:
+            rows += params[p_idx].shape[0]
+            p_idx += 1 + nf
+        cols = params[0].shape[1]
+        cols4 = cols // 4
+        out = torch.empty(rows, cols, device=params[0].device, dtype=torch.float32)
+
+        r0 = 0
+        p_idx = 0
+        m_idx = 0
+        with cupy_stream(out.device):
+            kernel = compile_kernel(
+                ("merge_quant_factors",), _SRC, "merge_quant_factors"
+            )
+            for nf in factor_counts:
+                w = params[p_idx]
+                nr = w.shape[0]
+                v_ptrs = [0, 0, 0, 0]
+                m_ptrs = [0, 0, 0, 0]
+                for k in range(nf):
+                    v_ptrs[k] = params[p_idx + 1 + k].data_ptr()
+                    m_ptrs[k] = maps[m_idx + k].data_ptr()
+                if nr > 0:
+                    n4 = nr * cols4
+                    kernel(
+                        (min((n4 + 255) // 256, _MAX_BLOCKS),),
+                        (256,),
+                        (
+                            out[r0:].data_ptr(),
+                            w.data_ptr(),
+                            np.int32(nr),
+                            np.int32(cols4),
+                            v_ptrs[0],
+                            m_ptrs[0],
+                            v_ptrs[1],
+                            m_ptrs[1],
+                            v_ptrs[2],
+                            m_ptrs[2],
+                            v_ptrs[3],
+                            m_ptrs[3],
+                            s,
+                            inv,
+                            dq,
+                        ),
+                    )
+                r0 += nr
+                p_idx += 1 + nf
+                m_idx += nf
+
+        ctx.factor_counts = factor_counts
+        ctx.maps = maps
+        ctx.shapes = [p.shape for p in params]
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        grad = grad.contiguous()
+        grads = [None] * len(ctx.shapes)
+        r0 = 0
+        p_idx = 0
+        m_idx = 0
+        cols = grad.shape[1]
+        for nf in ctx.factor_counts:
+            nr = ctx.shapes[p_idx][0]
+            g = grad[r0 : r0 + nr]
+            grads[p_idx] = g
+            for k in range(nf):
+                g_rows = ctx.shapes[p_idx + 1 + k][0]
+                # Fast exact reductions for K32H3 regular strides (3 x 32 x 768)
+                if nr == 3 * 32 * 768 and g_rows == 768:
+                    grads[p_idx + 1 + k] = g.view(3, 32, 768, cols).sum(dim=(0, 1))
+                elif nr == 3 * 32 * 768 and g_rows == 32 * 768:
+                    grads[p_idx + 1 + k] = g.view(3, 32 * 768, cols).sum(dim=0)
+                elif nr == 3 * 32 * 768 and g_rows == 3 * 768:
+                    grads[p_idx + 1 + k] = (
+                        g.view(3, 32, 768, cols).sum(dim=1).reshape(3 * 768, cols)
+                    )
+                else:
+                    vr, vg = _valid_pairs(ctx.maps[m_idx + k])
+                    gv = torch.zeros(g_rows, cols, device=g.device, dtype=g.dtype)
+                    gv.index_add_(0, vg, g[vr])
+                    grads[p_idx + 1 + k] = gv
+            r0 += nr
+            p_idx += 1 + nf
+            m_idx += nf
+        return (None, None, None, None, *grads)
+
+
+def merge_factors_and_fake_quantize(segs, scale, do_quant: bool):
+    factor_counts = tuple(len(vf) for _, vf in segs)
+    maps = tuple(m for _, vf in segs for _, m in vf)
+    params = [p for w, vf in segs for p in (w, *(v for v, _ in vf))]
+    return _MergeFactorsFakeQuant.apply(scale, do_quant, factor_counts, maps, *params)

@@ -26,7 +26,12 @@ class NNUEModel(nn.Module):
         # The data loader computes the layer-stack index from these keys
         self.ls_keys = config.ls_keys
 
-        self.input = ComposedFeatureTransformer(feature_cls, self.L1, self.quantization)
+        self.input = ComposedFeatureTransformer(
+            feature_cls,
+            self.L1,
+            self.quantization,
+            hier_factors=config.ft_hier_factors,
+        )
         self.feature_name = self.input.FEATURE_NAME
         self.input_feature_name = self.input.INPUT_FEATURE_NAME
         self.feature_hash = self.input.HASH

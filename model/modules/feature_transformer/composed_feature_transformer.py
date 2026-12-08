@@ -23,6 +23,7 @@ class ComposedFeatureTransformer(nn.Module):
         feature_classes: list[Callable[[int], InputFeature]],
         l1_size: int,
         quantization: QuantizationManager,
+        hier_factors: bool = False,
     ):
         super().__init__()
 
@@ -31,8 +32,14 @@ class ComposedFeatureTransformer(nn.Module):
 
         self.l1_size = l1_size
         self.num_outputs = l1_size
+        self.hier_factors = hier_factors
 
-        features = [fc(self.num_outputs) for fc in feature_classes]
+        features = [
+            fc(self.num_outputs, hier_factors=hier_factors)
+            if hier_factors
+            else fc(self.num_outputs)
+            for fc in feature_classes
+        ]
         self.features = nn.ModuleList(features)
 
         self.bias = nn.Parameter(torch.empty(self.num_outputs, dtype=torch.float32))
@@ -70,6 +77,16 @@ class ComposedFeatureTransformer(nn.Module):
         fake_quantize_weights: bool = False,
     ):
         b = self.bias
+        fsegs = _fwq.factor_segments_of(self.features)
+        if _fwq.factors_usable(fsegs):
+            merged = _fwq.merge_factors_and_fake_quantize(
+                fsegs,
+                self.quantization.weight_scales_dict["ft_weight"],
+                fake_quantize_weights,
+            )
+            if fake_quantize_weights:
+                b = self.quantization.fake_quantize_weights(b, "ft_bias")
+            return merged, b
         if fake_quantize_weights:
             segs = _fwq.segments_of(self.features)
             if _fwq.usable(segs):

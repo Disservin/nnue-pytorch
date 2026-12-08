@@ -41,6 +41,9 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
     threat_lr_mult: float = 0.5
     """Learning-rate multiplier for the Full_Threats rows."""
 
+    hier_virtual_lr_mult: float = 0.15
+    """Learning-rate multiplier for hierarchical virtual factor tables (--ft-hier-factors)."""
+
     def get_optimizer_wrapper(self):
         optimizer_name = self.optimizer_name.lower().strip()
         wrapper_factory = OPTIMIZER_WRAPPERS.get(optimizer_name)
