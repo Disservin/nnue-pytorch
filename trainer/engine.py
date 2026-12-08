@@ -66,9 +66,9 @@ def is_one_cycle(scheduler: Any) -> bool:
         return False
     if isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR):
         return True
-    # The project wraps OneCycleLR in SafeOneCycleLR.
+    # The project wraps OneCycleLR in SafeOneCycleLR and also supports WSDScheduler.
     name = scheduler.__class__.__name__
-    return "OneCycleLR" in name
+    return "OneCycleLR" in name or "WSDScheduler" in name
 
 
 def _unwrap_module(module: nn.Module) -> nn.Module:
