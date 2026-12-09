@@ -1029,9 +1029,14 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
       (1.0 - std::clamp(config.tree_sample_accept, 0.0, 1.0)) * static_cast<double>(~0ULL));
     const uint64_t decided_skip_threshold = static_cast<uint64_t>(
       (1.0 - std::clamp(config.decided_accept, 0.0, 1.0)) * static_cast<double>(~0ULL));
+    // Captures (when `filtered`) are kept with probability capture_accept. 0 keeps the
+    // historical behaviour (skip all captures) and, like 1, draws no random number.
+    const double   capture_accept = std::clamp(config.capture_accept, 0.0, 1.0);
+    const uint64_t capture_skip_threshold =
+      static_cast<uint64_t>((1.0 - capture_accept) * static_cast<double>(~0ULL));
 
     return [config, random_skip_threshold, tree_sample_skip_threshold, decided_skip_threshold,
-            target_pc_weights_lut, target_pc_weights_total,
+            capture_accept, capture_skip_threshold, target_pc_weights_lut, target_pc_weights_total,
             early_ply_accept_prob = std::move(early_ply_accept_prob)](const TrainingDataEntry& e) {
         static constexpr int    VALUE_NONE = 32002;
 
@@ -1068,8 +1073,15 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
 
         if (config.random_fen_skipping && (prng() < random_skip_threshold))
             return true;
-        if (config.filtered && (e.isCapturingMove() || e.isInCheck()))
-            return true;
+        if (config.filtered)
+        {
+            if (e.isInCheck())
+                return true;
+            if (e.isCapturingMove()
+                && (capture_accept <= 0.0
+                    || (capture_accept < 1.0 && prng() < capture_skip_threshold)))
+                return true;
+        }
 
         if (config.wld_filtered)
         {

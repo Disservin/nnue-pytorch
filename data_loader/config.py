@@ -53,6 +53,8 @@ class DataloaderSkipConfig:
     """Positions whose |score| is at least this are kept with probability `decided_accept`. 0 = disabled."""
     decided_accept: float = 0.3
     """Acceptance probability for positions at or above `decided_score`."""
+    capture_accept: float = 0.0
+    """With `filtered`, positions whose move is a capture (and not in check) are kept with this probability instead of always skipped. 0 = skip all captures."""
 
 
 @dataclass
@@ -136,6 +138,7 @@ class CDataloaderSkipConfig(ctypes.Structure):
         ("tree_sample_accept", ctypes.c_double),
         ("decided_score", ctypes.c_int),
         ("decided_accept", ctypes.c_double),
+        ("capture_accept", ctypes.c_double),
     ]
 
     def __init__(self, config: DataloaderSkipConfig):
@@ -163,6 +166,7 @@ class CDataloaderSkipConfig(ctypes.Structure):
             tree_sample_accept=config.tree_sample_accept,
             decided_score=config.decided_score,
             decided_accept=config.decided_accept,
+            capture_accept=config.capture_accept,
         )
 
 
