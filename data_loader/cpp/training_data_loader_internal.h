@@ -92,6 +92,10 @@ struct SparseBatch final {
     // White offsets [size + 1], black offsets [size + 1], white IDs, black IDs,
     // layer-stack indices [size].
     int* packed;
+    // The entry's move as side-to-move-relative squares, oriented like the
+    // side-to-move features (see policy_squares): from [size], then to [size];
+    // -1 when the entry has no usable move. Only read by the policy auxiliary loss.
+    int* move_squares;
 
 #ifdef NNUE_LOADER_STATISTICS
     std::vector<struct binpack::TrainingDataEntry> entries_copy;

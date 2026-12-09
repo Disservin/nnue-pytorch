@@ -91,6 +91,7 @@ def eval_model_batch(
         _outcome,
         _score,
         layer_stack_indices,
+        *_rest,
     ) = batch.contents.get_tensors(device)
 
     evals = [

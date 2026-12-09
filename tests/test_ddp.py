@@ -201,8 +201,10 @@ def test_ddp_ranks_stay_in_sync(tmp_path):
 
 
 @pytest.mark.skipif(not _data_loader_built(), reason="data loader library not built")
-def test_train_script_two_ranks(tmp_path):
-    """Run train.py under torchrun with two CPU ranks, including validation."""
+@pytest.mark.parametrize("extra_args", [[], ["--policy-aux-ratio=0.2"]])
+def test_train_script_two_ranks(tmp_path, extra_args):
+    """Run train.py under torchrun with two CPU ranks, including validation (also with the
+    policy auxiliary head, whose parameters DDP must synchronize)."""
     with open(os.path.join(REPO_ROOT, ".pgo", "small.binpack"), "rb") as f:
         chunk = f.read()
     # The loader gives each rank every WORLD_SIZE-th chunk of a file, and
@@ -230,6 +232,7 @@ def test_train_script_two_ranks(tmp_path):
         "--num_workers=1",
         "--threads=1",
         f"--default_root_dir={root_dir}",
+        *extra_args,
     ]
     log_path = tmp_path / "train.log"
     with open(log_path, "w") as log:
@@ -259,3 +262,7 @@ def test_train_script_two_ranks(tmp_path):
     # --batch-size is the global batch, which train.py splits across the ranks
     steps_per_epoch = epoch_size // batch_size
     assert ckpt["global_step"] == max_epochs * steps_per_epoch
+    has_head = any("policy_head" in k for k in ckpt["state_dict"])
+    assert has_head == bool(extra_args)
+    if extra_args:
+        assert "[val policy aux]" in output, output[-4000:]

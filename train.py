@@ -290,6 +290,8 @@ def main():
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
+        # Build or drop the training-only policy head for this run's --policy-aux-ratio.
+        nnue.configure_policy_aux()
 
     input_feature_name = nnue.model.input_feature_name
     ls_keys = nnue.model.ls_keys

@@ -118,6 +118,15 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    policy_aux_ratio: float = 0.0
+    """Training-only policy auxiliary loss (0.0 = off, no head is built). When > 0, two linear
+    heads on the feature-transformer output (the input of the first dense layer) predict the
+    from- and to-square of each entry's move, side-to-move relative. The added loss is
+    ratio * aux * (main / aux) with both scale terms detached (aux = CE(from) + CE(to)), so
+    the aux term's magnitude is `ratio` times the main loss whatever their raw scales and its
+    gradient is the aux gradient rescaled by main/aux; e.g. 0.2 = the aux term is 20% of the
+    main loss. The head is dropped at export: the .nnue is unchanged. train_loss/val_loss
+    stay the main loss alone; the aux CE and top-1 accuracies are logged separately."""
 
 
 @dataclass(kw_only=True)

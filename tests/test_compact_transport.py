@@ -50,7 +50,7 @@ def test_packed_layout_matches_host_rows(batch_size: int) -> None:
     batch = _fen_batch(batch_size)
     try:
         native = batch.contents
-        _, _, white, black, _, _, stacks = native.get_tensors("cpu")
+        _, _, white, black, _, _, stacks, *_ = native.get_tensors("cpu")
         nw, nb = native.num_active_white_features, native.num_active_black_features
         packed = _packed(native)
         wo = packed[: batch_size + 1]

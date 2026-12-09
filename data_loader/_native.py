@@ -28,6 +28,9 @@ class SparseBatch(ctypes.Structure):
         # Feature IDs, packed: white offsets [size + 1], black offsets [size + 1], white IDs,
         # black IDs, layer-stack indices [size].
         ("packed", ctypes.POINTER(ctypes.c_int)),
+        # The entry's move, side-to-move-relative: from-squares [size], then to-squares [size];
+        # -1 for entries without a usable move. Read only by the policy auxiliary loss.
+        ("move_squares", ctypes.POINTER(ctypes.c_int)),
     ]
 
     def get_tensors(
@@ -42,7 +45,13 @@ class SparseBatch(ctypes.Structure):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
     ]:
+        """(us, them, white_indices, black_indices, outcome, score, layer_stack_index,
+        move_from, move_to). The last two are int64 [size] squares of the entry's move in the
+        side to move's feature frame (-1 when there is none), for the policy auxiliary loss;
+        consumers that do not use them unpack with ``*_rest``."""
         size = self.size
         max_active = self.max_active_features
 
@@ -68,6 +77,16 @@ class SparseBatch(ctypes.Structure):
         ].view(size)
 
         # Keep layer-stack indices as int64 for indexing on the target device.
+        # From- and to-squares of the move (2 * size ints), a separate small copy so the
+        # packed-ID transport is unchanged.
+        move_block = copy_to_device(
+            torch.from_numpy(
+                np.ctypeslib.as_array(self.move_squares, shape=(size * 2,))
+            ),
+            device,
+            use_pinned_memory,
+        )
+
         if not us.is_cuda and use_pinned_memory:
             them = torch.empty_like(us, pin_memory=True)
             them.fill_(1.0)
@@ -77,9 +96,16 @@ class SparseBatch(ctypes.Structure):
                 size, dtype=torch.int64, device="cpu", pin_memory=True
             )
             layer_stack_index.copy_(layer_stack_index_i32)
+            move_squares = torch.empty(
+                size * 2, dtype=torch.int64, device="cpu", pin_memory=True
+            )
+            move_squares.copy_(move_block)
         else:
             them = 1.0 - us
             layer_stack_index = layer_stack_index_i32.to(dtype=torch.int64)
+            move_squares = move_block.to(dtype=torch.int64)
+        move_from = move_squares[0:size]
+        move_to = move_squares[size : 2 * size]
 
         return (
             us,
@@ -89,6 +115,8 @@ class SparseBatch(ctypes.Structure):
             outcome,
             score,
             layer_stack_index,
+            move_from,
+            move_to,
         )
 
 

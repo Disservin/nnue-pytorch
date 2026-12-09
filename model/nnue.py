@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
 
@@ -84,6 +85,44 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     return loss
 
 
+POLICY_METRICS = ("policy_ce", "policy_from_acc", "policy_to_acc", "total_loss")
+
+
+def calculate_policy_aux(
+    from_logits: Tensor,
+    to_logits: Tensor,
+    move_from: Tensor,
+    move_to: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """CE(from) + CE(to), averaged over entries with a move (-1 = none), and the top-1
+    accuracies of the from- and to-square. Zero (not NaN) when no entry has a move."""
+    valid = move_from >= 0
+    count = valid.sum().clamp(min=1).to(from_logits.dtype)
+    ce_from = F.cross_entropy(
+        from_logits.float(), move_from, ignore_index=-1, reduction="none"
+    )
+    ce_to = F.cross_entropy(
+        to_logits.float(), move_to, ignore_index=-1, reduction="none"
+    )
+    aux = (ce_from + ce_to).sum() / count
+    with torch.no_grad():
+        acc_from = ((from_logits.argmax(dim=1) == move_from) & valid).sum() / count
+        acc_to = ((to_logits.argmax(dim=1) == move_to) & valid).sum() / count
+    return aux, acc_from, acc_to
+
+
+def combine_policy_aux(main_loss: Tensor, aux: Tensor, ratio: float) -> Tensor:
+    """main + ratio * aux * (main / aux), the scale terms detached: the aux term's value is
+    ratio * main whatever the raw scales, its gradient the aux gradient times ratio * main / aux.
+    The clamp guards a zero aux (no moves in the batch, or a perfect head)."""
+    scale = main_loss.detach() / aux.detach().clamp(min=1e-12)
+    return main_loss + ratio * aux * scale
+
+
+def _unwrap_compiled(module: nn.Module) -> nn.Module:
+    return getattr(module, "_orig_mod", module)
+
+
 class NNUE(nn.Module):
     def __init__(
         self,
@@ -127,6 +166,50 @@ class NNUE(nn.Module):
                 "val_loss_epoch": MeanMetric(nan_strategy="disable"),
             }
         )
+
+        self.configure_policy_aux()
+
+    # --- policy auxiliary loss (training only, never exported) ---
+    @property
+    def policy_aux_ratio(self) -> float:
+        return getattr(self.config.loss_params, "policy_aux_ratio", 0.0)
+
+    @property
+    def has_policy_head(self) -> bool:
+        return getattr(_unwrap_compiled(self.model), "policy_head", None) is not None
+
+    def configure_policy_aux(self) -> None:
+        """Build or drop the policy head (and its metrics) to match --policy-aux-ratio.
+        Call again after replacing self.config, before torch.compile and the optimizer
+        (train.py does so for --resume-from-model). With ratio 0 nothing is built."""
+        ratio = self.policy_aux_ratio
+        if ratio < 0.0:
+            raise ValueError(f"--policy-aux-ratio must be >= 0, got {ratio}.")
+        _unwrap_compiled(self.model).set_policy_head(ratio > 0.0)
+        if ratio > 0.0:
+            if getattr(self, "policy_metrics", None) is None:
+                self.policy_metrics = MetricCollection(
+                    {
+                        f"{stage}_{name}": MeanMetric(nan_strategy="disable")
+                        for stage in ("train", "val")
+                        for name in POLICY_METRICS
+                    }
+                )
+        else:
+            self.policy_metrics = None
+
+    def compute_policy_metrics(self, stage: str) -> dict[str, float]:
+        """Epoch means of the policy diagnostics for stage, then reset them."""
+        if getattr(self, "policy_metrics", None) is None:
+            return {}
+        out = {}
+        for name in POLICY_METRICS:
+            metric = self.policy_metrics[f"{stage}_{name}"]
+            if metric.update_count == 0:
+                continue
+            out[f"{stage}_{name}_epoch"] = metric.compute().item()
+            metric.reset()
+        return out
 
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
@@ -255,6 +338,18 @@ class NNUE(nn.Module):
             for (lr, wd), params in _merged.items()
         ]
 
+        # Training-only policy head: its own group (base lr, no weight decay), appended last
+        # so the groups of the exported net are exactly those of a run without it.
+        policy_head = _unwrap_compiled(self.model).policy_head
+        if policy_head is not None:
+            train_params.append(
+                {
+                    "params": list(policy_head.parameters()),
+                    "lr": LRs[0],
+                    "weight_decay": 0.0,
+                }
+            )
+
         train_params = [group for group in train_params if len(group["params"]) > 0]
 
         return self.optimizer_wrapper.configure_optimizers(train_params)
@@ -348,6 +443,21 @@ class NNUE(nn.Module):
             remap = {k.replace("_orig_mod.", ""): k for k in expected}
             state_dict = {remap.get(k, k): v for k, v in state_dict.items()}
 
+        # The policy head is training-only: weights trained with it load into a model without
+        # it (serialize.py, ftperm, a run with --policy-aux-ratio 0), and a model with it starts
+        # from weights without it (fresh head).
+        policy_prefixes = ("model.policy_head.", "model._orig_mod.policy_head.")
+        expected_policy = {
+            k: v for k, v in expected.items() if k.startswith(policy_prefixes)
+        }
+        if expected_policy:
+            if not any(k.startswith(policy_prefixes) for k in state_dict):
+                state_dict.update(expected_policy)
+        else:
+            state_dict = {
+                k: v for k, v in state_dict.items() if not k.startswith(policy_prefixes)
+            }
+
         super().load_state_dict(state_dict, *args, **kwargs)
 
         if lambda_scheduler_state is not None:
@@ -372,14 +482,15 @@ class NNUE(nn.Module):
 
     def train_step(self, batch, current_epoch, global_step):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["train_loss_epoch"].update(loss)
-        return {"loss": loss, "train_loss": loss.detach()}
+        loss, total = self.compute_loss_and_total(batch, global_step)
+        self.loss_metrics["train_loss_epoch"].update(loss.detach())
+        # train_loss stays the main loss (comparable with runs without the policy head).
+        return {"loss": total, "train_loss": loss.detach()}
 
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
+        loss, _total = self.compute_loss_and_total(batch, global_step)
         self.loss_metrics["val_loss_epoch"].update(loss)
         return {"val_loss": loss}
 
@@ -397,7 +508,18 @@ class NNUE(nn.Module):
 
         return hook
 
+    def forward_kwargs(self) -> dict:
+        """Extra model() keyword arguments for training and validation."""
+        if not self.has_policy_head:
+            return {}
+        return {"return_policy": True}
+
     def compute_loss(self, batch: tuple[Tensor, ...], current_step: int):
+        """The main loss alone (as upstream)."""
+        return self.compute_loss_and_total(batch, current_step)[0]
+
+    def compute_loss_and_total(self, batch: tuple[Tensor, ...], current_step: int):
+        """(main loss, loss to backpropagate). They are the same tensor without the policy head."""
         quantize = current_step >= self.config.fake_quant_warmup_steps
         (
             us,
@@ -407,8 +529,9 @@ class NNUE(nn.Module):
             _outcome,
             _score,
             layer_stack_indices,
+            *_rest,
         ) = batch
-        scorenet = self.model(
+        output = self.model(
             us,
             them,
             white_indices,
@@ -416,8 +539,45 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            **self.forward_kwargs(),
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
+        return self.loss_and_total_from_output(output, batch, current_step)
+
+    def loss_and_total_from_output(
+        self, output, batch: tuple[Tensor, ...], current_step: int
+    ):
+        """Split model() output into the eval and the policy logits; return (main, total)."""
+        if not isinstance(output, tuple):
+            loss = self.compute_loss_with_scorenet(output, batch, current_step)
+            return loss, loss
+        scorenet, from_logits, to_logits = output
+        loss = self.compute_loss_with_scorenet(scorenet, batch, current_step)
+        return loss, self.add_policy_aux(loss, from_logits, to_logits, batch)
+
+    def add_policy_aux(
+        self,
+        loss: Tensor,
+        from_logits: Tensor,
+        to_logits: Tensor,
+        batch: tuple[Tensor, ...],
+    ) -> Tensor:
+        """main + the scale-free policy term (see --policy-aux-ratio); logs its diagnostics."""
+        if len(batch) < 9:
+            raise RuntimeError(
+                "--policy-aux-ratio needs batches with the move squares "
+                "(rebuild the data loader)."
+            )
+        move_from, move_to = batch[7], batch[8]
+        aux, acc_from, acc_to = calculate_policy_aux(
+            from_logits, to_logits, move_from, move_to
+        )
+        total = combine_policy_aux(loss, aux, self.policy_aux_ratio)
+        stage = "train" if self.training else "val"
+        self.policy_metrics[f"{stage}_policy_ce"].update(aux.detach())
+        self.policy_metrics[f"{stage}_policy_from_acc"].update(acc_from)
+        self.policy_metrics[f"{stage}_policy_to_acc"].update(acc_to)
+        self.policy_metrics[f"{stage}_total_loss"].update(total.detach())
+        return total
 
     def compute_loss_with_scorenet(
         self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int

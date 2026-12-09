@@ -567,6 +567,37 @@ static std::size_t packed_capacity(std::size_t size, std::size_t max_active) {
     return 3 * size + 2 + 2 * size * max_active;
 }
 
+// The int block: the packed IDs, then the move squares (2 * size) at a fixed offset.
+static std::size_t int_capacity(std::size_t size, std::size_t max_active) {
+    return packed_capacity(size, max_active) + 2 * size;
+}
+
+// The entry's move as (from, to) in the frame of the side to move's features:
+// orient_flip_2(stm, sq, stm king), i.e. ranks mirrored when black is to move and
+// files mirrored when that king is on files a-d, as HalfKAv2_hm and the threat
+// features orient the side-to-move perspective. Castling (stored as king takes
+// own rook) is mapped to the king's destination. {-1, -1} when there is no
+// usable move (null move, or the from-square does not hold a piece of the side
+// to move, e.g. a placeholder move).
+static std::pair<int, int> policy_squares(const TrainingDataEntry& e) {
+    const Position& pos  = e.pos;
+    const Move&     move = e.move;
+    const Color     stm  = pos.sideToMove();
+    if (move.from == Square::none() || move.to == Square::none() || move.from == move.to)
+        return {-1, -1};
+    const Piece moved = pos.pieceAt(move.from);
+    if (moved == Piece::none() || moved.color() != stm)
+        return {-1, -1};
+
+    Square to = move.to;
+    if (move.type == MoveType::Castle)
+        to = Square(move.to.file() > move.from.file() ? fileG : fileC, move.from.rank());
+
+    const Square ksq = pos.kingSquare(stm);
+    return {static_cast<int>(orient_flip_2(stm, move.from, ksq)),
+            static_cast<int>(orient_flip_2(stm, to, ksq))};
+}
+
 SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
                          const LayerStackKeys&                  ls_keys,
                          const std::vector<TrainingDataEntry>&  entries,
@@ -581,7 +612,7 @@ SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
     num_active_white_features = 0;
     num_active_black_features = 0;
     const std::size_t floats  = std::size_t(size) * 3;
-    const std::size_t ints    = packed_capacity(size, max_active_features);
+    const std::size_t ints    = int_capacity(size, max_active_features);
 
     if (m_buffer_pool)
     {
@@ -598,6 +629,8 @@ SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
     outcome  = m_float_block + size;
     score    = m_float_block + 2 * size;
     packed   = m_int_block;
+
+    move_squares = m_int_block + packed_capacity(size, max_active_features);
 
     // Black IDs and layer-stack indices are parked in the tail of the buffer
     // and moved behind the white IDs once the white count is known.
@@ -631,7 +664,7 @@ SparseBatch::~SparseBatch() {
     {
         m_buffer_pool->release(
           {std::unique_ptr<float[]>(m_float_block), std::unique_ptr<int[]>(m_int_block)},
-          std::size_t(size) * 3, packed_capacity(size, max_active_features));
+          std::size_t(size) * 3, int_capacity(size, max_active_features));
     }
     else
     {
@@ -645,6 +678,10 @@ void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
     outcome[i]  = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
     score[i]    = e.score;
+
+    const auto [from, to]  = policy_squares(e);
+    move_squares[i]        = from;
+    move_squares[size + i] = to;
 }
 
 void SparseBatch::unpack_into_padding(int* dense) const {
@@ -710,8 +747,7 @@ FeaturedBatchStream::FeaturedBatchStream(
     // normally exist at a time. Recycle that working set without growing a
     // process-global cache or keeping buffers alive after the stream closes.
     m_buffer_pool = std::make_shared<SparseBatchBufferPool>(
-      std::size_t(batch_size) * 3,
-      packed_capacity(batch_size, m_feature_set->max_active_features()),
+      std::size_t(batch_size) * 3, int_capacity(batch_size, m_feature_set->max_active_features()),
       std::size_t(m_batch_queue_capacity) + m_num_workers.load() + 1);
     m_stop_flag.store(false);
 

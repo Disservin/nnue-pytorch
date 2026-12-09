@@ -7,6 +7,20 @@ from .modules.layer_stacks import stack_count, stack_keys
 from .quantize import QuantizationManager
 
 
+class PolicyHead(nn.Module):
+    """Training-only auxiliary head: from- and to-square logits of the entry's move
+    (side-to-move relative), factorized as two linear layers on the FT output.
+    Never exported; serialization and the engine ignore it."""
+
+    def __init__(self, in_features: int):
+        super().__init__()
+        self.from_linear = nn.Linear(in_features, 64)
+        self.to_linear = nn.Linear(in_features, 64)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.from_linear(x), self.to_linear(x)
+
+
 class NNUEModel(nn.Module):
     def __init__(
         self,
@@ -38,6 +52,19 @@ class NNUEModel(nn.Module):
         self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
 
         self.input.init_weights()
+
+        # Training-only; see set_policy_head.
+        self.policy_head: PolicyHead | None = None
+
+    def set_policy_head(self, enabled: bool) -> None:
+        """Add (fresh init) or remove the training-only policy head. Call after the rest of
+        the model is built so that its initialization does not shift the other layers'.
+        A no-op when the head already is in the requested state."""
+        if enabled and self.policy_head is None:
+            device = self.layer_stacks.l1.linear.weight.device
+            self.policy_head = PolicyHead(self.L1).to(device)
+        elif not enabled:
+            self.policy_head = None
 
     @torch.no_grad()
     def clip_weights(self, include_input):
@@ -117,7 +144,12 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_policy: bool = False,
     ):
+        """Return the eval, or (eval, from logits, to logits) when return_policy is set.
+
+        The policy head reads l0_, the FT output exactly as the first dense layer gets it.
+        """
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
         l0_ = self.forward_ft(
@@ -131,5 +163,10 @@ class NNUEModel(nn.Module):
         x = self.layer_stacks(
             l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
         )
+        if not return_policy:
+            return x
 
-        return x
+        if self.policy_head is None:
+            raise RuntimeError("return_policy requires a model with a policy head.")
+        from_logits, to_logits = self.policy_head(l0_)
+        return x, from_logits, to_logits
