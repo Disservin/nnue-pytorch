@@ -367,6 +367,83 @@ struct PP_3Wide {
     }
 };
 
+// Attack state of each square in the zone of each king. Must match Features::KingSafety in
+// Stockfish and KingSafety in model/modules/features/king_safety.py.
+//
+// The zone of a king is the 3x4 box from one rank behind it to two ranks in front of it (forward
+// as seen by its owner), one file to either side: slot = (dy + 1) * 3 + (dx + 1), dy in -1..2
+// forward, dx in -1..1 mirrored so that +1 points to the h-file for a king on files e-h and to
+// the a-file for a king on files a-d. The state of a square is a 6-bit mask: bits 0-4 for an
+// attack by an enemy pawn, knight, bishop, rook or queen (full board occupancy), bit 5 for an
+// attack by a friendly piece other than the king. A nonzero state is active as
+// ((king != perspective) * 12 + slot) * 64 + state.
+struct KingSafety {
+    static constexpr std::string_view NAME = "King_Safety";
+
+    static constexpr int NUM_SLOTS           = 12;
+    static constexpr int NUM_STATES          = 64;
+    static constexpr int INPUTS              = 2 * NUM_SLOTS * NUM_STATES;
+    static constexpr int MAX_ACTIVE_FEATURES = 2 * NUM_SLOTS;
+
+    static std::pair<int, int>
+    fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
+        auto&          pos      = e.pos;
+        const Bitboard occupied = pos.piecesBB();
+
+        // attacks[c][i]: squares attacked by pieces of color c and type pawn + i, i in 0..4
+        Bitboard attacks[2][5];
+        for (Color c : {Color::White, Color::Black})
+        {
+            const int ci  = static_cast<int>(c);
+            attacks[ci][0] = bb::pawnAttacks(pos.piecesBB(Piece(PieceType::Pawn, c)), c);
+            for (int i = 1; i < 5; ++i)
+            {
+                const PieceType pt = PieceType(static_cast<int>(PieceType::Pawn) + i);
+                Bitboard        b  = Bitboard::fromBits(0);
+                for (Square from : pos.piecesBB(Piece(pt, c)))
+                    b |= bb::attacks(pt, from, occupied);
+                attacks[ci][i] = b;
+            }
+        }
+
+        int k = 0;
+        for (Color king : {Color::White, Color::Black})
+        {
+            const int      ki       = static_cast<int>(king);
+            const int      them     = 1 - ki;
+            const Bitboard defended = attacks[ki][0] | attacks[ki][1] | attacks[ki][2]
+                                    | attacks[ki][3] | attacks[ki][4];
+            const int      ksq      = static_cast<int>(pos.kingSquare(king));
+            const int      kf = ksq & 7, kr = ksq >> 3;
+            const int      fwd    = king == Color::White ? 1 : -1;
+            const bool     mirror = kf < 4;
+            const int      kingId = king != color;
+
+            for (int dy = -1; dy <= 2; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const int f = kf + dx, r = kr + dy * fwd;
+                    if (f < 0 || f > 7 || r < 0 || r > 7)
+                        continue;
+
+                    const Square sq    = Square(r * 8 + f);
+                    int          state = 0;
+                    for (int i = 0; i < 5; ++i)
+                        state |= int(attacks[them][i].isSet(sq)) << i;
+                    state |= int(defended.isSet(sq)) << 5;
+
+                    if (state == 0)
+                        continue;
+
+                    const int slot = (dy + 1) * 3 + (mirror ? 1 - dx : dx + 1);
+                    features[k++]  = (kingId * NUM_SLOTS + slot) * NUM_STATES + state;
+                }
+        }
+
+        return {k, INPUTS};
+    }
+};
+
 struct ComposedFeatureExtractor: IFeatureExtractor {
     std::vector<std::unique_ptr<IFeatureExtractor>> extractors;
     int                                             m_inputs;
@@ -423,6 +500,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<FullThreats>>();
     if (name == "PP_3Wide")
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
+    if (name == "King_Safety")
+        return std::make_unique<SimpleExtractor<KingSafety>>();
     if (name == "K32H3")
         return std::make_unique<SimpleExtractor<K32H3>>();
     return nullptr;
