@@ -201,8 +201,10 @@ def test_ddp_ranks_stay_in_sync(tmp_path):
 
 
 @pytest.mark.skipif(not _data_loader_built(), reason="data loader library not built")
-def test_train_script_two_ranks(tmp_path):
-    """Run train.py under torchrun with two CPU ranks, including validation."""
+@pytest.mark.parametrize("extra_args", [[], ["--ft-sparsity-ratio=0.1"]])
+def test_train_script_two_ranks(tmp_path, extra_args):
+    """Run train.py under torchrun with two CPU ranks, including validation (also with the
+    FT sparsity penalty, whose density metrics are averaged across ranks)."""
     with open(os.path.join(REPO_ROOT, ".pgo", "small.binpack"), "rb") as f:
         chunk = f.read()
     # The loader gives each rank every WORLD_SIZE-th chunk of a file, and
@@ -230,6 +232,7 @@ def test_train_script_two_ranks(tmp_path):
         "--num_workers=1",
         "--threads=1",
         f"--default_root_dir={root_dir}",
+        *extra_args,
     ]
     log_path = tmp_path / "train.log"
     with open(log_path, "w") as log:
@@ -259,3 +262,6 @@ def test_train_script_two_ranks(tmp_path):
     # --batch-size is the global batch, which train.py splits across the ranks
     steps_per_epoch = epoch_size // batch_size
     assert ckpt["global_step"] == max_epochs * steps_per_epoch
+    # Validation density is logged at every ratio, train density only with the penalty.
+    assert "[val ft sparsity]" in output, output[-4000:]
+    assert ("[train ft sparsity]" in output) == bool(extra_args), output[-4000:]

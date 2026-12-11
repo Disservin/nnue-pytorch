@@ -290,6 +290,8 @@ def main():
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
+        # Validate --ft-sparsity-ratio and add the density metrics a pickled NNUE may lack.
+        nnue.configure_ft_sparsity()
 
     input_feature_name = nnue.model.input_feature_name
     ls_keys = nnue.model.ls_keys

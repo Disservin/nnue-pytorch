@@ -118,6 +118,18 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    ft_sparsity_ratio: float = 0.0
+    """Training-only FT output sparsity penalty (0.0 = off, training identical to upstream).
+    When > 0, adds ratio * pen * main / max(pen, 1/128) with both scale terms detached, where
+    pen is the mean of the feature-transformer output that feeds the first dense layer (the
+    fake-quantized clipped pairwise product, = mean engine uint8 / 128): the term's value is
+    `ratio` times the main loss and its gradient the L1 gradient rescaled by main/pen; e.g.
+    0.1 = the penalty is 10% of the main loss. The 1/128 floor (mean byte 1; master nets sit
+    near 2.9) keeps a near-silent FT output, as at init, from getting an exploding
+    coefficient; below it the term is smaller than ratio * main. More zero bytes let the
+    engine's sparse first layer skip more 4-byte chunks. The export format is unchanged.
+    train_loss/val_loss stay the main loss alone; the engine-rounded nonzero byte and chunk
+    fractions are logged per epoch (train and val; at ratio 0 validation only)."""
 
 
 @dataclass(kw_only=True)
