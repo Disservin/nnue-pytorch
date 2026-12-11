@@ -122,7 +122,10 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_ft: bool = False,
     ):
+        """Return the eval, or (eval, l0_) when return_ft is set: l0_ is the FT output exactly
+        as the first dense layer gets it (used by --ft-sparsity-ratio)."""
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
         l0_ = self.forward_ft(
@@ -136,5 +139,6 @@ class NNUEModel(nn.Module):
         x = self.layer_stacks(
             l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
         )
-
+        if return_ft:
+            return x, l0_
         return x

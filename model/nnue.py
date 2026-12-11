@@ -3,6 +3,12 @@ from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
 
 from .config import NNUEConfig
+from .ft_sparsity import (
+    FT_SPARSITY_METRICS,
+    combine_ft_sparsity,
+    ft_density,
+    ft_sparsity_penalty,
+)
 from .lambda_utils import LambdaController
 from .model import NNUEModel
 
@@ -84,6 +90,10 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     return loss
 
 
+def _unwrap_compiled(module: nn.Module) -> nn.Module:
+    return getattr(module, "_orig_mod", module)
+
+
 class NNUE(nn.Module):
     def __init__(
         self,
@@ -127,6 +137,65 @@ class NNUE(nn.Module):
                 "val_loss_epoch": MeanMetric(nan_strategy="disable"),
             }
         )
+
+        self.configure_ft_sparsity()
+
+    # --- FT output sparsity penalty (training only; see LossParams.ft_sparsity_ratio) ---
+    # Train-side density metrics are sampled every this many steps (they cost a few passes
+    # over the (batch, L1) FT output); validation measures every batch.
+    FT_METRICS_TRAIN_EVERY = 8
+
+    @property
+    def ft_sparsity_ratio(self) -> float:
+        return getattr(self.config.loss_params, "ft_sparsity_ratio", 0.0)
+
+    def configure_ft_sparsity(self) -> None:
+        """Check --ft-sparsity-ratio and make sure the (stateless, non-persistent) density
+        metrics exist. Call again after replacing self.config (train.py does so for
+        --resume-from-model, whose pickled NNUE may predate this option)."""
+        ratio = self.ft_sparsity_ratio
+        if ratio < 0.0:
+            raise ValueError(f"--ft-sparsity-ratio must be >= 0, got {ratio}.")
+        if getattr(self, "ft_sparsity_metrics", None) is None:
+            self.ft_sparsity_metrics = MetricCollection(
+                {
+                    f"{stage}_{name}": MeanMetric(nan_strategy="disable")
+                    for stage in ("train", "val")
+                    for name in FT_SPARSITY_METRICS
+                }
+            )
+
+    def _update_ft_metrics(self, l0_: Tensor, total: Tensor | None) -> None:
+        stage = "train" if self.training else "val"
+        metrics = self.ft_sparsity_metrics
+        quantization = _unwrap_compiled(self.model).quantization
+        with torch.no_grad():
+            byte_frac, chunk_frac = ft_density(l0_, quantization)
+            metrics[f"{stage}_ft_nnz_byte_frac"].update(byte_frac)
+            metrics[f"{stage}_ft_nnz_chunk_frac"].update(chunk_frac)
+            metrics[f"{stage}_ft_mean_act"].update(ft_sparsity_penalty(l0_.detach()))
+            if total is not None:
+                metrics[f"{stage}_total_loss"].update(total.detach())
+
+    def compute_ft_sparsity_metrics(self, stage: str) -> dict[str, float]:
+        """Epoch means of the FT density diagnostics for stage, then reset them."""
+        metrics = getattr(self, "ft_sparsity_metrics", None)
+        if metrics is None:
+            return {}
+        out = {}
+        for name in FT_SPARSITY_METRICS:
+            metric = metrics[f"{stage}_{name}"]
+            if metric.update_count == 0:
+                continue
+            out[f"{stage}_{name}_epoch"] = metric.compute().item()
+            metric.reset()
+        return out
+
+    def forward_kwargs(self) -> dict:
+        """Extra model() keyword arguments for training and validation."""
+        if self.ft_sparsity_ratio > 0.0:
+            return {"return_ft": True}
+        return {}
 
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
@@ -422,16 +491,41 @@ class NNUE(nn.Module):
 
     def train_step(self, batch, current_epoch, global_step):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["train_loss_epoch"].update(loss)
-        return {"loss": loss, "train_loss": loss.detach()}
+        if self.ft_sparsity_ratio <= 0.0:
+            loss = self.compute_loss(batch, global_step)
+            self.loss_metrics["train_loss_epoch"].update(loss)
+            return {"loss": loss, "train_loss": loss.detach()}
+        loss, total = self.compute_loss_and_total(batch, global_step)
+        self.loss_metrics["train_loss_epoch"].update(loss.detach())
+        # train_loss stays the main loss (comparable with runs without the penalty).
+        return {"loss": total, "train_loss": loss.detach()}
 
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
+        if self.ft_sparsity_ratio <= 0.0:
+            loss = self.compute_loss(batch, global_step)
+            # Density diagnostics from a separate no-grad FT pass, so the loss path (and the
+            # compiled graph) stays exactly upstream's.
+            self._update_ft_metrics(self._eval_ft(batch, global_step), None)
+        else:
+            loss, _total = self.compute_loss_and_total(batch, global_step)
         self.loss_metrics["val_loss_epoch"].update(loss)
         return {"val_loss": loss}
+
+    def _quantize_flags(self, current_step: int) -> tuple[bool, bool]:
+        quantize = current_step >= self.config.fake_quant_warmup_steps
+        return (
+            self.config.use_fake_act_quantization and quantize,
+            self.config.use_fake_weight_quantization and quantize,
+        )
+
+    @torch.no_grad()
+    def _eval_ft(self, batch: tuple[Tensor, ...], current_step: int) -> Tensor:
+        us, them, white_indices, black_indices, *_rest = batch
+        return _unwrap_compiled(self.model).forward_ft(
+            us, them, white_indices, black_indices, *self._quantize_flags(current_step)
+        )
 
     def prefetch_hook(self):
         """``hook(batch)`` for the loader's prefetch thread (DevicePrefetcher), or None: the
@@ -446,6 +540,36 @@ class NNUE(nn.Module):
             prepare(white_indices, black_indices)
 
         return hook
+
+    def compute_loss_and_total(self, batch: tuple[Tensor, ...], current_step: int):
+        """(main loss, loss to backpropagate); the same tensor at --ft-sparsity-ratio 0."""
+        us, them, white_indices, black_indices, _outcome, _score, ls_indices = batch
+        output = self.model(
+            us,
+            them,
+            white_indices,
+            black_indices,
+            ls_indices,
+            *self._quantize_flags(current_step),
+            **self.forward_kwargs(),
+        )
+        return self.loss_and_total_from_output(output, batch, current_step)
+
+    def loss_and_total_from_output(
+        self, output, batch: tuple[Tensor, ...], current_step: int
+    ):
+        """Split model() output into the eval and the FT output; return (main, total)."""
+        if not isinstance(output, tuple):
+            loss = self.compute_loss_with_scorenet(output, batch, current_step)
+            return loss, loss
+        scorenet, l0_ = output
+        loss = self.compute_loss_with_scorenet(scorenet, batch, current_step)
+        total = combine_ft_sparsity(
+            loss, ft_sparsity_penalty(l0_), self.ft_sparsity_ratio
+        )
+        if not self.training or current_step % self.FT_METRICS_TRAIN_EVERY == 0:
+            self._update_ft_metrics(l0_, total)
+        return loss, total
 
     def compute_loss(self, batch: tuple[Tensor, ...], current_step: int):
         quantize = current_step >= self.config.fake_quant_warmup_steps
