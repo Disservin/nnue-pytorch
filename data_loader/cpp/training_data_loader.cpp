@@ -52,6 +52,32 @@ struct K32H3 {
       -1, -1, -1, -1, 7, 6, 5, 4,
       -1, -1, -1, -1, 3, 2, 1, 0
     };
+
+// K32H3 with 12 king buckets (PlentyChess layout). Same index formula; must match
+// model/modules/features/k12h3.py and Stockfish Features::K12H3.
+struct K12H3 {
+    static constexpr std::string_view NAME = "K12H3";
+
+    static constexpr int NUM_SQ              = 64;
+    static constexpr int NUM_PT              = 12;
+    static constexpr int NUM_PLANES          = NUM_SQ * NUM_PT;
+    static constexpr int NUM_KING_BUCKETS    = 12;
+    static constexpr int NUM_STATES          = 3;
+    static constexpr int NUM_BUCKETS         = NUM_KING_BUCKETS * NUM_STATES;
+    static constexpr int INPUTS              = NUM_PLANES * NUM_BUCKETS;
+    static constexpr int MAX_ACTIVE_FEATURES = 32;
+
+    // clang-format off
+    static constexpr int KingBuckets[64] = {
+      -1, -1, -1, -1,  3,  2,  1,  0,
+      -1, -1, -1, -1,  7,  6,  5,  4,
+      -1, -1, -1, -1,  9,  9,  8,  8,
+      -1, -1, -1, -1, 10, 10, 10, 10,
+      -1, -1, -1, -1, 11, 11, 11, 11,
+      -1, -1, -1, -1, 11, 11, 11, 11,
+      -1, -1, -1, -1, 11, 11, 11, 11,
+      -1, -1, -1, -1, 11, 11, 11, 11
+    };
     // clang-format on
 
     static int block_idx(const Position& pos, Color color) {
@@ -425,6 +451,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
     if (name == "K32H3")
         return std::make_unique<SimpleExtractor<K32H3>>();
+    if (name == "K12H3")
+        return std::make_unique<SimpleExtractor<K12H3>>();
     return nullptr;
 }
 
