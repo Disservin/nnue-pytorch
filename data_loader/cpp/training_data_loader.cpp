@@ -52,6 +52,36 @@ struct K32H3 {
       -1, -1, -1, -1, 7, 6, 5, 4,
       -1, -1, -1, -1, 3, 2, 1, 0
     };
+    // clang-format on
+
+    static int block_idx(const Position& pos, Color color) {
+        if (pos.piecesBB(Piece(PieceType::Queen, !color)).any())
+            return 2;
+        for (Color c : {Color::White, Color::Black})
+            if (pos.piecesBB(Piece(PieceType::Rook, c)).any()
+                || pos.piecesBB(Piece(PieceType::Queen, c)).any())
+                return 1;
+        return 0;
+    }
+
+    static std::pair<int, int>
+    fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
+        auto&      pos    = e.pos;
+        const auto ksq    = pos.kingSquare(color);
+        const int  kb     = KingBuckets[static_cast<int>(orient_flip_2(color, ksq, ksq))];
+        const int  bucket = block_idx(pos, color) * NUM_KING_BUCKETS + kb;
+
+        int j = 0;
+        for (Square sq : pos.piecesBB())
+        {
+            const Piece p     = pos.pieceAt(sq);
+            const int   p_idx = static_cast<int>(p.type()) * 2 + (p.color() != color);
+            features[j++]     = static_cast<int>(orient_flip_2(color, sq, ksq)) + p_idx * NUM_SQ
+                          + bucket * NUM_PLANES;
+        }
+        return {j, INPUTS};
+    }
+};
 
 // K32H3 with 12 king buckets (PlentyChess layout). Same index formula; must match
 // model/modules/features/k12h3.py and Stockfish Features::K12H3.
