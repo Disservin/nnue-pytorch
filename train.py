@@ -275,6 +275,11 @@ def main():
         )
     else:
         assert os.path.exists(args.resume_from_model)
+        if args.nnue_config.l2_prune_on_resume:
+            raise ValueError(
+                "--l2-prune-on-resume works with --resume-from-checkpoint only "
+                "(--resume-from-model keeps the pickled model's L2)."
+            )
         try:
             nnue = torch.load(
                 args.resume_from_model, weights_only=False, map_location="cpu"

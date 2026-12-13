@@ -130,6 +130,11 @@ class NNUEConfig(FeatureConfig):
     """Train without fake quantization (activations and weights) for the first N steps."""
     init_seed: int = -1
     """Seed torch right before the model is built, so the initialization is reproducible; -1 leaves it unseeded."""
+    l2_prune_on_resume: bool = False
+    """With --resume-from-checkpoint: if the checkpoint's L2 is wider than --l2, keep the --l2 neurons with the
+    most weight through them (summed over layer stacks; the two skip-connection neurons always stay) and drop the
+    rest, with their optimizer state. The LR and lambda schedules continue unchanged. Does nothing when the widths
+    agree (a restart from an already pruned checkpoint). Not supported with --resume-from-model."""
 
     model_config: OmitArgPrefixes[ModelConfig] = field(default_factory=ModelConfig)
     loss_params: OmitArgPrefixes[LossParams] = field(default_factory=LossParams)

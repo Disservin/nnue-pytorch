@@ -340,6 +340,13 @@ class NNUE(nn.Module):
         jitter_buffer_value = state_dict.pop("jitter_buffer_value", None)
         optimizer_state = state_dict.pop("optimizer_state_dict", None)
 
+        if getattr(self.config, "l2_prune_on_resume", False):
+            from .l2_prune import maybe_prune_l2
+
+            state_dict, optimizer_state = maybe_prune_l2(
+                self, state_dict, optimizer_state
+            )
+
         # If this NNUE (or a submodule) was torch.compile'd, the expected keys
         # contain _orig_mod. prefixes that plain checkpoint keys don't have.
         # Build a mapping from the plain key to the actual key and remap.
