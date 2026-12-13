@@ -10,6 +10,7 @@ from model.ft_sparsity import (
     FT_PENALTY_FLOOR,
     combine_ft_sparsity,
     engine_ft_bytes,
+    ft_chunk_sparsity_penalty,
     ft_density,
     ft_sparsity_penalty,
 )
@@ -38,10 +39,11 @@ def _batch():
         stream.destroy_sparse_batch(batch)
 
 
-def _config(ratio: float) -> NNUEConfig:
+def _config(ratio: float, mode: str = "byte") -> NNUEConfig:
     config = NNUEConfig()
     config.model_config.L1 = 64
     config.loss_params.ft_sparsity_ratio = ratio
+    config.loss_params.ft_sparsity_mode = mode
     return config
 
 
@@ -220,3 +222,66 @@ def test_density_on_hand_made_tensor():
     assert chunk_frac.item() == pytest.approx(3 / 8)
     # The penalty value is the mean engine byte / 128.
     assert ft_sparsity_penalty(k / 128).item() == pytest.approx(k.mean().item() / 128)
+
+
+def test_chunk_penalty_values():
+    # One position, four chunks: empty, one lone byte, four equal bytes, mixed.
+    x = torch.tensor([[0, 0, 0, 0, 8, 0, 0, 0, 2, 2, 2, 2, 3, 4, 0, 0]], dtype=torch.float32)
+    norms = torch.tensor([0.0, 8.0, 4.0, 5.0])
+    assert ft_chunk_sparsity_penalty(x).item() == pytest.approx(norms.mean().item() / 2, abs=1e-5)
+    # Four equal values: chunk penalty == byte penalty.
+    same = torch.full((3, 8), 0.25)
+    assert ft_chunk_sparsity_penalty(same).item() == pytest.approx(
+        ft_sparsity_penalty(same).item(), rel=1e-5
+    )
+    # m <= pen <= 2m on random non-negative input.
+    r = torch.rand(64, 32) * (torch.rand(64, 32) < 0.3)
+    m = ft_sparsity_penalty(r).item()
+    assert m <= ft_chunk_sparsity_penalty(r).item() + 1e-6 <= 2 * m + 2e-6
+    with pytest.raises(ValueError):
+        ft_chunk_sparsity_penalty(torch.zeros(2, 6))
+
+
+def test_chunk_penalty_gradient_targets_sparse_chunks():
+    x = torch.tensor([[0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1]], dtype=torch.float32)
+    x.requires_grad_(True)
+    ft_chunk_sparsity_penalty(x).backward()
+    g = x.grad[0]
+    # An all-zero chunk gets no gradient (finite, not NaN).
+    assert torch.equal(g[:4], torch.zeros(4))
+    # A lone byte is pushed twice as hard as a byte in a full chunk of equal values.
+    assert g[4].item() == pytest.approx(2 * g[8].item(), rel=1e-5)
+    assert g[5].item() == 0.0
+
+
+def test_chunk_mode_trains_and_reports_main_loss():
+    batch = _batch()
+    torch.manual_seed(0)
+    plain = NNUE(_config(0.0), max_epoch=1, num_batches_per_epoch=1)
+    _spread_ft(plain)
+    byte = NNUE(_config(0.1, "byte"), max_epoch=1, num_batches_per_epoch=1)
+    chunk = NNUE(_config(0.1, "chunk"), max_epoch=1, num_batches_per_epoch=1)
+    for n in (byte, chunk):
+        n.load_state_dict(plain.state_dict())
+        n.configure_optimizers()
+        n.train()
+    torch.manual_seed(1)
+    out_b = byte.train_step(batch, 0, 0)
+    torch.manual_seed(1)
+    out_c = chunk.train_step(batch, 0, 0)
+    # Same main loss; the scale-free total is 1.1 x main in both modes.
+    assert torch.equal(out_b["train_loss"], out_c["train_loss"])
+    torch.testing.assert_close(out_c["loss"].detach(), out_c["train_loss"] * 1.1)
+    out_b["loss"].backward()
+    out_c["loss"].backward()
+    # The two penalties push the FT differently.
+    assert not torch.equal(byte.model.input.bias.grad, chunk.model.input.bias.grad)
+    # Metrics stay the byte-based ones in both modes.
+    assert set(chunk.compute_ft_sparsity_metrics("train")) == {
+        "train_ft_nnz_byte_frac_epoch",
+        "train_ft_nnz_chunk_frac_epoch",
+        "train_ft_mean_act_epoch",
+        "train_total_loss_epoch",
+    }
+    with pytest.raises(ValueError):
+        NNUE(_config(0.1, "word"))

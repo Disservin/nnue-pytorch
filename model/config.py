@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 import tyro
 from tyro.conf import OmitArgPrefixes
@@ -118,6 +118,13 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    ft_sparsity_mode: Literal["byte", "chunk"] = "byte"
+    """Form of the --ft-sparsity-ratio penalty. "byte": the mean FT output (an L1 penalty on
+    every byte). "chunk": a group-lasso penalty, the mean over the engine's 4-byte chunks of
+    each chunk's L2 norm / 2, which pushes hardest on chunks that are nearly empty, so that
+    whole chunks become zero (the engine skips only all-zero chunks). Equal to "byte" when
+    every chunk holds four equal values, and between 1x and 2x it in general, so the same
+    ratio gives a comparable strength. Ignored at ratio 0."""
     ft_sparsity_ratio: float = 0.0
     """Training-only FT output sparsity penalty (0.0 = off, training identical to upstream).
     When > 0, adds ratio * pen * main / max(pen, 1/128) with both scale terms detached, where

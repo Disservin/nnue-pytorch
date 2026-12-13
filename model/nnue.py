@@ -5,7 +5,9 @@ from torchmetrics import MeanMetric, MetricCollection
 from .config import NNUEConfig
 from .ft_sparsity import (
     FT_SPARSITY_METRICS,
+    FT_SPARSITY_MODES,
     combine_ft_sparsity,
+    ft_chunk_sparsity_penalty,
     ft_density,
     ft_sparsity_penalty,
 )
@@ -149,6 +151,17 @@ class NNUE(nn.Module):
     def ft_sparsity_ratio(self) -> float:
         return getattr(self.config.loss_params, "ft_sparsity_ratio", 0.0)
 
+    @property
+    def ft_sparsity_mode(self) -> str:
+        return getattr(self.config.loss_params, "ft_sparsity_mode", "byte")
+
+    def ft_penalty(self, l0_: Tensor) -> Tensor:
+        """The penalty --ft-sparsity-mode selects (the density metrics always use the byte
+        mean, ft_mean_act, so runs in both modes stay comparable)."""
+        if self.ft_sparsity_mode == "chunk":
+            return ft_chunk_sparsity_penalty(l0_)
+        return ft_sparsity_penalty(l0_)
+
     def configure_ft_sparsity(self) -> None:
         """Check --ft-sparsity-ratio and make sure the (stateless, non-persistent) density
         metrics exist. Call again after replacing self.config (train.py does so for
@@ -156,6 +169,11 @@ class NNUE(nn.Module):
         ratio = self.ft_sparsity_ratio
         if ratio < 0.0:
             raise ValueError(f"--ft-sparsity-ratio must be >= 0, got {ratio}.")
+        if self.ft_sparsity_mode not in FT_SPARSITY_MODES:
+            raise ValueError(
+                f"--ft-sparsity-mode must be one of {FT_SPARSITY_MODES}, "
+                f"got {self.ft_sparsity_mode!r}."
+            )
         if getattr(self, "ft_sparsity_metrics", None) is None:
             self.ft_sparsity_metrics = MetricCollection(
                 {
@@ -515,7 +533,7 @@ class NNUE(nn.Module):
         scorenet, l0_ = output
         loss = self.compute_loss_with_scorenet(scorenet, batch, current_step)
         total = combine_ft_sparsity(
-            loss, ft_sparsity_penalty(l0_), self.ft_sparsity_ratio
+            loss, self.ft_penalty(l0_), self.ft_sparsity_ratio
         )
         if not self.training or current_step % self.FT_METRICS_TRAIN_EVERY == 0:
             self._update_ft_metrics(l0_, total)

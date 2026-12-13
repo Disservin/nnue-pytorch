@@ -73,6 +73,40 @@ def ft_sparsity_penalty(l0_: Tensor) -> Tensor:
     return l0_.float().mean()
 
 
+# Added inside the square root of each chunk's norm so the gradient of an all-zero chunk is 0
+# (x / sqrt(0 + eps) * 0) instead of NaN. Adds at most sqrt(eps) / 2 = 5e-7 to the penalty,
+# negligible against FT_PENALTY_FLOOR (7.8e-3).
+FT_CHUNK_NORM_EPS = 1e-12
+
+FT_SPARSITY_MODES = ("byte", "chunk")
+
+
+def ft_chunk_sparsity_penalty(l0_: Tensor) -> Tensor:
+    """Group-lasso form of ft_sparsity_penalty over the engine's 4-byte chunks (--ft-sparsity-mode
+    chunk): the mean over chunks of each chunk's L2 norm, divided by 2 (= sqrt(4)), so that a
+    chunk of four equal values v scores v, the same as the byte penalty (their mean).
+
+    In general m <= pen <= 2m, where m is the byte penalty (the L2 norm of 4 non-negative
+    values lies between their sum / 2 and their sum, and m is the mean over chunks of sum / 4),
+    so the 1/128 floor and the ratio keep their meaning.
+    The engine only gains when a whole chunk is zero. Under the byte penalty every nonzero byte
+    is pushed equally; here a byte is pushed by x_i / ||chunk||, so a lone nonzero byte in an
+    otherwise zero chunk is pushed twice as hard as a byte in a chunk of four equal values, and
+    small bytes in a busy chunk are pushed less. The pressure goes where it can empty chunks.
+
+    Chunks are 4 consecutive l0_ columns. Each perspective's L1/2 products are contiguous with
+    L1/2 % 4 == 0, so these are the engine's chunks in the trainer's neuron order. ftperm
+    (serialize --ft_optimize) starts from that order and only applies swaps that increase
+    the number of zero chunks, so the export keeps at least the trained chunk sparsity."""
+    x = l0_.float()
+    n, width = x.shape
+    if width % ENGINE_NNZ_CHUNK != 0:
+        raise ValueError(f"FT output width {width} is not a multiple of 4.")
+    sq = x.reshape(n, width // ENGINE_NNZ_CHUNK, ENGINE_NNZ_CHUNK).square().sum(-1)
+    # The L2 norm of 4 equal values v is 2v, so / 2 makes such a chunk score v.
+    return torch.sqrt(sq + FT_CHUNK_NORM_EPS).mean() / 2
+
+
 def combine_ft_sparsity(main_loss: Tensor, penalty: Tensor, ratio: float) -> Tensor:
     """main + ratio * pen * (main / max(pen, FT_PENALTY_FLOOR)), scale terms detached.
 
