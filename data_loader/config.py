@@ -47,12 +47,12 @@ class DataloaderSkipConfig:
     """Ply soft filter control point x4."""
     ply_y4: float = 0.8
     """Ply soft filter control point y4."""
-    tree_sample_accept: float = 0.12
-    """Acceptance probability for search-tree samples (ply 9999), which skip the other filters."""
+    tree_sample_accept: float = 0.17
+    """Acceptance probability for search-tree samples (ply 9999), which skip the other filters except `decided_accept`."""
     decided_score: int = 1000
     """Positions whose |score| is at least this are kept with probability `decided_accept`. 0 = disabled."""
     decided_accept: float = 0.3
-    """Acceptance probability for positions at or above `decided_score`."""
+    """Acceptance probability for positions at or above `decided_score`, search-tree samples included."""
 
 
 @dataclass

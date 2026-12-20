@@ -1035,9 +1035,15 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             early_ply_accept_prob = std::move(early_ply_accept_prob)](const TrainingDataEntry& e) {
         static constexpr int    VALUE_NONE = 32002;
 
+        auto& prng = rng::get_thread_local_rng();
+
+        const auto skip_decided = [&] {
+            return config.decided_score > 0 && std::abs(e.score) >= config.decided_score
+                && prng() < decided_skip_threshold;
+        };
+
         if (e.ply == TREE_SAMPLE_PLY)
-            return e.score == VALUE_NONE
-                || rng::get_thread_local_rng()() < tree_sample_skip_threshold;
+            return e.score == VALUE_NONE || prng() < tree_sample_skip_threshold || skip_decided();
 
         static thread_local int last_ply   = -1;
         static thread_local int last_score = VALUE_NONE;
@@ -1064,8 +1070,6 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         if (e.ply <= config.early_fen_skipping)
             return true;
 
-        auto& prng = rng::get_thread_local_rng();
-
         if (config.random_fen_skipping && (prng() < random_skip_threshold))
             return true;
         if (config.filtered && (e.isCapturingMove() || e.isInCheck()))
@@ -1079,8 +1083,7 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                 return true;
         }
 
-        if (config.decided_score > 0 && std::abs(e.score) >= config.decided_score
-            && prng() < decided_skip_threshold)
+        if (skip_decided())
             return true;
 
         if (config.simple_eval_skipping > 0
