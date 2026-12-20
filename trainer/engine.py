@@ -194,6 +194,30 @@ class SimpleTrainer:
         for logger in self.loggers:
             logger.log_metrics(metrics, step=step)
 
+    def _log_error_metrics(self, stage: str) -> None:
+        """Log the error head's epoch diagnostics, averaged over ranks."""
+        nnue = _unwrap_module(self.model)
+        if not hasattr(nnue, "compute_error_metrics"):
+            return
+        metrics = nnue.compute_error_metrics(stage)
+        if not metrics:
+            return
+        if self.world_size > 1:
+            values = torch.tensor(list(metrics.values()), device=self.device)
+            dist.all_reduce(values, op=dist.ReduceOp.SUM)
+            values /= self.world_size
+            metrics = dict(zip(metrics, values.tolist(), strict=True))
+        self.callback_metrics.update(metrics)
+        if self.rank == 0:
+            print(
+                f"[{stage} error head] "
+                + " ".join(f"{k}={v:.6f}" for k, v in metrics.items()),
+                flush=True,
+            )
+        self._log_metrics(
+            {**metrics, "epoch": self.current_epoch}, step=self.global_step
+        )
+
     def _training_step(self, batch):
         if self._ddp_model is not None:
             # DDP wraps the inner NNUEModel; run its forward to get scorenet,
@@ -208,7 +232,8 @@ class SimpleTrainer:
                 layer_stack_indices,
             ) = batch
             quantize = self.global_step >= self.model.config.fake_quant_warmup_steps
-            scorenet = self._ddp_model(
+            nnue = _unwrap_module(self.model)
+            output = self._ddp_model(
                 us,
                 them,
                 white_indices,
@@ -216,9 +241,13 @@ class SimpleTrainer:
                 layer_stack_indices,
                 self.model.config.use_fake_act_quantization and quantize,
                 self.model.config.use_fake_weight_quantization and quantize,
+                **nnue.forward_kwargs(),
             )
-            loss = _unwrap_module(self.model).compute_loss_with_scorenet(
-                scorenet, batch, self.global_step
+            error = None
+            if isinstance(output, tuple):
+                output, error = output
+            loss = nnue.compute_loss_with_scorenet(
+                output, batch, self.global_step, error
             )
             _unwrap_module(self.model).loss_metrics["train_loss_epoch"].update(
                 loss.detach()
@@ -391,6 +420,7 @@ class SimpleTrainer:
             {"train_loss_epoch": train_loss_epoch, "epoch": self.current_epoch},
             step=self.global_step,
         )
+        self._log_error_metrics("train")
 
         if hasattr(self.model, "on_train_epoch_end"):
             self.model.on_train_epoch_end()
@@ -463,6 +493,7 @@ class SimpleTrainer:
             {"val_loss_epoch": mean_val_loss, "epoch": self.current_epoch},
             step=self.global_step,
         )
+        self._log_error_metrics("val")
 
         if hasattr(self.model, "on_validation_epoch_end"):
             self.model.on_validation_epoch_end()

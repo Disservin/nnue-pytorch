@@ -4,6 +4,7 @@ from torch import nn
 from .config import ModelConfig
 from .modules import ComposedFeatureTransformer, LayerStacks, get_feature_cls
 from .modules.layer_stacks import stack_count, stack_keys
+from .modules.stacked_linear import StackedLinear
 from .quantize import QuantizationManager
 
 
@@ -40,9 +41,21 @@ class NNUEModel(nn.Module):
         )
         self.num_ls_buckets = self.layer_stacks.count
 
-        self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
-
         self.input.init_weights()
+
+        # Created after all other initialisation, so the random init of the other
+        # layers is the same with and without the error head.
+        self.error_head: StackedLinear | None = None
+        if config.error_head:
+            self.error_head = StackedLinear(
+                self.L2 * 2 + self.L3 * 2,
+                1,
+                self.num_ls_buckets,
+                self.quantization,
+                "ls_error",
+            )
+
+        self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
 
     @torch.no_grad()
     def clip_weights(self, include_input):
@@ -122,7 +135,14 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_error: bool = False,
+        detach_error: bool = True,
     ):
+        """Return the eval, or (eval, predicted error) when return_error is set.
+
+        The predicted error comes from a head on the inputs of the output layer.
+        detach_error stops its gradient from reaching the rest of the network.
+        """
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
         l0_ = self.forward_ft(
@@ -133,8 +153,23 @@ class NNUEModel(nn.Module):
             fake_quantize_acts,
             fake_quantize_weights,
         )
-        x = self.layer_stacks(
-            l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
-        )
+        if not return_error:
+            return self.layer_stacks(
+                l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
+            )
 
-        return x
+        if self.error_head is None:
+            raise RuntimeError("return_error requires a model built with error_head.")
+
+        x, features = self.layer_stacks(
+            l0_,
+            layer_stack_indices,
+            fake_quantize_acts,
+            fake_quantize_weights,
+            return_features=True,
+        )
+        if detach_error:
+            features = features.detach()
+        error = self.error_head(features, layer_stack_indices, fake_quantize_weights)
+
+        return x, error

@@ -84,6 +84,42 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     return loss
 
 
+@torch.no_grad()
+def calculate_error_target(scorenet, score, outcome, loss_params, actual_lambda):
+    """How far the eval is from its training target, in expected score: |pt - qf| of
+    calculate_sf_loss. This is what the error head learns to predict."""
+    score = remap_tablebase_score(
+        score,
+        base=loss_params.tb_remap_base,
+        scale=loss_params.tb_remap_scale,
+        decay=loss_params.tb_remap_decay,
+    )
+    q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
+    qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
+    qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
+
+    s = (score - loss_params.out_offset) / loss_params.out_scaling
+    sm = (-score - loss_params.out_offset) / loss_params.out_scaling
+    pf = 0.5 * (1.0 + s.sigmoid() - sm.sigmoid())
+
+    t = torch.where(outcome > 1.0, pf, outcome)
+    pt = pf * actual_lambda + t * (1.0 - actual_lambda)
+    return (pt - qf).abs()
+
+
+def calculate_error_losses(predicted, target):
+    """Squared error of the error head, and for comparison the squared error of predicting
+    the batch mean: the head is only useful if it clearly beats that."""
+    loss = (predicted - target).pow(2).mean()
+    with torch.no_grad():
+        baseline = (target - target.mean()).pow(2).mean()
+    return loss, baseline, target.mean()
+
+
+def _unwrap_compiled(module: nn.Module) -> nn.Module:
+    return getattr(module, "_orig_mod", module)
+
+
 class NNUE(nn.Module):
     def __init__(
         self,
@@ -127,6 +163,40 @@ class NNUE(nn.Module):
                 "val_loss_epoch": MeanMetric(nan_strategy="disable"),
             }
         )
+
+        # Error head diagnostics, only updated when the model has an error head.
+        self.error_metrics = MetricCollection(
+            {
+                f"{stage}_{name}": MeanMetric(nan_strategy="disable")
+                for stage in ("train", "val")
+                for name in ("error_loss", "error_loss_mean", "error_mean")
+            }
+        )
+
+    @property
+    def has_error_head(self) -> bool:
+        return getattr(_unwrap_compiled(self.model), "error_head", None) is not None
+
+    def forward_kwargs(self) -> dict:
+        """Extra model() keyword arguments for training and validation."""
+        if not self.has_error_head:
+            return {}
+        return {
+            "return_error": True,
+            "detach_error": self.config.loss_params.error_head_detach,
+        }
+
+    def compute_error_metrics(self, stage: str) -> dict[str, float]:
+        """Epoch means of the error-head diagnostics for stage, then reset them.
+        error_loss / error_loss_mean below 1 means the head beats a constant guess."""
+        if not self.has_error_head:
+            return {}
+        out = {}
+        for name in ("error_loss", "error_loss_mean", "error_mean"):
+            metric = self.error_metrics[f"{stage}_{name}"]
+            out[f"{stage}_{name}_epoch"] = metric.compute().item()
+            metric.reset()
+        return out
 
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
@@ -294,6 +364,19 @@ class NNUE(nn.Module):
                     }
                 )
 
+        error_head = _unwrap_compiled(self.model).error_head
+        if error_head is not None:
+            train_params.append(
+                {
+                    "params": [error_head.linear.weight],
+                    "lr": LRs[8],
+                    "weight_decay": dense_wd,
+                }
+            )
+            train_params.append(
+                {"params": [error_head.linear.bias], "lr": LRs[9], "weight_decay": 0.0}
+            )
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 
@@ -398,6 +481,15 @@ class NNUE(nn.Module):
             remap = {k.replace("_orig_mod.", ""): k for k in expected}
             state_dict = {remap.get(k, k): v for k, v in state_dict.items()}
 
+        # A model with an error head may start from weights that never had one
+        # (e.g. finetuning a master net): the head then keeps its fresh init.
+        error_prefixes = ("model.error_head.", "model._orig_mod.error_head.")
+        expected_error = {
+            k: v for k, v in expected.items() if k.startswith(error_prefixes)
+        }
+        if expected_error and not any(k.startswith(error_prefixes) for k in state_dict):
+            state_dict.update(expected_error)
+
         super().load_state_dict(state_dict, *args, **kwargs)
 
         if lambda_scheduler_state is not None:
@@ -458,7 +550,7 @@ class NNUE(nn.Module):
             _score,
             layer_stack_indices,
         ) = batch
-        scorenet = self.model(
+        output = self.model(
             us,
             them,
             white_indices,
@@ -466,12 +558,25 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            **self.forward_kwargs(),
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
+        error = None
+        if isinstance(output, tuple):
+            output, error = output
+        return self.compute_loss_with_scorenet(output, batch, current_step, error)
 
     def compute_loss_with_scorenet(
-        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
+        self,
+        scorenet: Tensor,
+        batch: tuple[Tensor, ...],
+        current_step: int,
+        error: Tensor | None = None,
     ):
+        """Return the eval loss, plus the weighted error-head loss when training.
+
+        Validation reports the eval loss alone, so val_loss stays comparable with
+        runs without an error head.
+        """
         (
             _us,
             _them,
@@ -506,4 +611,18 @@ class NNUE(nn.Module):
             scorenet, score, outcome, self.config.loss_params, actual_lambda
         )
 
-        return sf_loss
+        if error is None:
+            return sf_loss
+
+        target = calculate_error_target(
+            scorenet.detach(), score, outcome, self.config.loss_params, actual_lambda
+        )
+        error_loss, error_loss_mean, error_mean = calculate_error_losses(error, target)
+        stage = "train" if self.training else "val"
+        self.error_metrics[f"{stage}_error_loss"].update(error_loss.detach())
+        self.error_metrics[f"{stage}_error_loss_mean"].update(error_loss_mean)
+        self.error_metrics[f"{stage}_error_mean"].update(error_mean)
+
+        if not self.training:
+            return sf_loss
+        return sf_loss + self.config.loss_params.error_loss_weight * error_loss

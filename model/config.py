@@ -37,6 +37,12 @@ class ModelConfig(LayerStacksConfig):
     # Not omitting prefix on purpose.
     quantize_config: QuantizationConfig = field(default_factory=QuantizationConfig)
 
+    error_head: bool = False
+    """Add a head predicting how far the eval is from its training target (the net's own
+    error, in expected score). It reads the same inputs as the output layer and is exported
+    as a fourth layer per stack, which changes the network hash: only an engine built for it
+    can load the net."""
+
 
 @dataclass(kw_only=True)
 class LambdaConfig:
@@ -118,6 +124,11 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    error_loss_weight: float = 1.0
+    """Weight of the error head's squared error in the training loss (requires --error-head)."""
+    error_head_detach: bool = True
+    """Stop the error loss's gradient at the error head, so the eval network trains exactly as
+    without it."""
 
 
 @dataclass(kw_only=True)

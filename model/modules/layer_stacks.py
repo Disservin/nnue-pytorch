@@ -89,6 +89,7 @@ class LayerStacks(nn.Module):
         ls_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_features: bool = False,
     ):
         l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
 
@@ -137,6 +138,8 @@ class LayerStacks(nn.Module):
         assert l3x_.shape[1] == 1, (
             f"Expected output shape (batch_size, 1), got {l3x_.shape}"
         )
+        if return_features:
+            return l3x_, l3_input
         return l3x_
 
     @staticmethod

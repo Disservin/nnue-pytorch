@@ -121,6 +121,9 @@ class QuantizationManager:
             "ls_l2_bias": self.weight_scale_hidden[1] * self.hidden_quantized_one,
             "ls_output_weight": self.weight_scale_hidden[2],
             "ls_output_bias": self.weight_scale_hidden[2] * self.hidden_quantized_one,
+            # The error head reads the output layer's inputs and is stored like it.
+            "ls_error_weight": self.weight_scale_hidden[2],
+            "ls_error_bias": self.weight_scale_hidden[2] * self.hidden_quantized_one,
         }
 
     def get_ft_weight_bounds(self, dtype: torch.dtype) -> tuple[float, float]:
@@ -177,7 +180,7 @@ class QuantizationManager:
     def generate_weight_clipping_config(
         self, model: "NNUEModel"
     ) -> list[WeightClippingConfig]:
-        return [
+        clipping: list[WeightClippingConfig] = [
             {
                 "params": [model.layer_stacks.l1.linear.weight],
                 "min_weight": -self.max_hidden_weight[0],
@@ -198,6 +201,16 @@ class QuantizationManager:
                 "stacked_layer": model.layer_stacks.output,
             },
         ]
+        error_head = getattr(model, "error_head", None)
+        if error_head is not None:
+            clipping.append(
+                {
+                    "params": [error_head.linear.weight],
+                    "min_weight": -self.max_hidden_weight[2],
+                    "max_weight": self.max_hidden_weight[2],
+                }
+            )
+        return clipping
 
     def quantize_feature_transformer_weights(
         self,
